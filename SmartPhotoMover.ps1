@@ -90,13 +90,18 @@ foreach ($numRaw in $numberList) {
         $sourcePath = Join-Path -Path $currentLocation -ChildPath $fileName
         $destPath = Join-Path -Path $targetPath -ChildPath $fileName
 
-        if (Test-Path -Path $sourcePath) {
+        if ((Test-Path -LiteralPath $sourcePath) -and (Test-Path -LiteralPath $destPath)) {
+            Write-Host "  [SKIPPED] $fileName is already in $folderName. Nothing was replaced." -ForegroundColor Yellow
+            $failCount++
+            $failedFiles += "$fileName (Already exists)"
+        }
+        elseif (Test-Path -LiteralPath $sourcePath) {
             try {
                 if ($isMove) {
-                    Move-Item -Path $sourcePath -Destination $destPath -Force -ErrorAction Stop
+                    Move-Item -LiteralPath $sourcePath -Destination $destPath -ErrorAction Stop
                     Write-Host "  [MOVED] $fileName" -ForegroundColor Green
                 } else {
-                    Copy-Item -Path $sourcePath -Destination $destPath -Force -ErrorAction Stop
+                    Copy-Item -LiteralPath $sourcePath -Destination $destPath -ErrorAction Stop
                     Write-Host "  [COPIED] $fileName" -ForegroundColor Green
                 }
                 $successCount++

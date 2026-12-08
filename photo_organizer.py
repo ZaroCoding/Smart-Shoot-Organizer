@@ -1,0 +1,1351 @@
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk, simpledialog
+import os
+import shutil
+import threading
+import sys
+import subprocess
+import time
+import io
+from datetime import datetime
+import queue
+
+import safe_files
+import video_tags
+
+# --- Library Checks ---
+try:
+    from PIL import Image, ImageTk, ImageOps, ImageDraw, ExifTags
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
+
+# Optional: OpenCV for video frame extraction
+try:
+    import cv2
+    HAS_CV2 = True
+except ImportError:
+    HAS_CV2 = False
+
+RIBBON_BG = "#e0e0e0"
+
+
+class RibbonItem(tk.Frame):
+    """One thumbnail in the bottom strip. The selected one is bigger, with a black and white border."""
+
+    def __init__(self, parent, thumb, color, command):
+        super().__init__(parent, bg=RIBBON_BG)
+        self.white = tk.Frame(self, bg=RIBBON_BG)
+        self.color = tk.Frame(self.white, bg=color)
+        small = thumb.copy()
+        small.thumbnail((80, 60))
+        self.small = ImageTk.PhotoImage(small)
+        self.big = ImageTk.PhotoImage(thumb)
+        self.button = tk.Button(self.color, image=self.small, command=command, relief="flat", bd=0)
+        self.mark = tk.Label(self.color, text="\u2713", bg="#178236", fg="white", font=("Arial", 11, "bold"))
+        self.mark.bind("<Button-1>", lambda e: command())
+        self.selected = None
+        self.set_selected(False)
+
+    def set_color(self, color):
+        self.color.config(bg=color)
+
+    def set_selected(self, selected):
+        if selected == self.selected: return
+        self.selected = selected
+        edge = 2 if selected else 0
+        self.config(bg="black" if selected else RIBBON_BG)
+        self.white.config(bg="white" if selected else RIBBON_BG)
+        self.button.config(image=self.big if selected else self.small)
+        self.white.pack(padx=edge, pady=edge)
+        self.color.pack(padx=edge, pady=edge)
+        pad = 5 if selected else 3
+        self.button.pack(padx=pad, pady=pad)
+
+    def set_good(self, good):
+        if good: self.mark.place(in_=self.button, relx=1.0, y=0, anchor="ne")
+        else: self.mark.place_forget()
+
+
+class PhotoOrganizerApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Smart Shoot Organizer")
+        self.root.geometry("1250x900")
+
+        if not HAS_PIL:
+            messagebox.showwarning("Missing Library", "Pillow is required.\nRun: pip install Pillow")
+
+        self.set_window_icon()
+
+        # --- State Data ---
+        self.vlc_path = self.find_vlc()
+        
+        # Visual Sorter Data
+        self.visual_source_dir = ""
+        self.visual_output_dir = "" 
+        self.image_files = [] 
+        self.file_labels = {}         
+        self.file_renames_sorted = {} 
+        self.current_image_index = -1
+        
+        # Smart Renamer Data
+        self.renamer_source_dir = ""
+        self.renamer_files = []
+        self.file_groups = {} # {filename: "Wide"}
+        self.current_renamer_index = -1
+        self.file_subscenes = {}  # {filename: sub-scene number, 0 = remove}
+        self.file_good = {}       # {filename: True / False} changed since loading
+        self.visual_generation = 0
+        self.journal = safe_files.Journal()
+        self.saved_tags = {}      # tags already inside the files
+        self.renamer_generation = 0
+        self.tagging_busy = False
+        self.exiftool_path = video_tags.find_exiftool()
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        
+        # Shared/Canvas State
+        self.pil_image_raw = None     
+        self.img_scale = 1.0
+        self.img_pos_x = 0
+        self.img_pos_y = 0
+        
+        # Ribbon Data
+        self.thumb_cache = {} 
+        self.ribbon_widgets = {} 
+        self.thumb_cache_renamer = {}
+        self.ribbon_widgets_renamer = {}
+
+        # --- UI Layout ---
+        f_undo = ttk.Frame(root)
+        f_undo.pack(side="bottom", fill="x", padx=10, pady=(0, 6))
+        ttk.Button(f_undo, text="Undo Last Move", command=self.undo_last_move).pack(side="right")
+        self.notebook = ttk.Notebook(root)
+        self.notebook.pack(fill="both", expand=True, padx=10, pady=10)
+
+        # Tab 1: Visual Sorter
+        self.tab_visual = ttk.Frame(self.notebook)
+        self.notebook.add(self.tab_visual, text="Visual Sorter")
+        self.init_visual_tab()
+        
+        # Tab 2: Smart Renamer (New)
+        self.tab_renamer = ttk.Frame(self.notebook)
+        self.notebook.add(self.tab_renamer, text="Smart Group & Renamer")
+        self.init_smart_rename_tab()
+
+        # Tab 3: Sequence Sorter
+        self.tab_sequence = ttk.Frame(self.notebook)
+        self.notebook.add(self.tab_sequence, text="Sequence Sorter")
+        self.init_sequence_tab()
+
+        # Tab 4: Help (New)
+        self.tab_help = ttk.Frame(self.notebook)
+        self.notebook.add(self.tab_help, text="Help")
+        self.init_help_tab()
+
+        if not HAS_CV2:
+            ttk.Label(root, text="Warning: OpenCV (cv2) not found. Video thumbnails will be placeholders.", foreground="red").pack(pady=2)
+
+    def set_window_icon(self):
+        try:
+            if getattr(sys, 'frozen', False):
+                base_path = sys._MEIPASS
+            else:
+                base_path = os.path.dirname(os.path.abspath(__file__))
+
+            if os.name == 'nt':
+                icon_path = os.path.join(base_path, "app_icon.ico")
+                if os.path.exists(icon_path):
+                    self.root.iconbitmap(icon_path)
+            else:
+                icon_path = os.path.join(base_path, "app_icon.png")
+                if os.path.exists(icon_path):
+                    img = tk.PhotoImage(file=icon_path)
+                    self.root.iconphoto(True, img)
+        except Exception:
+            pass
+
+    def find_vlc(self):
+        paths = []
+        if sys.platform == 'win32':
+            paths = [r"C:\Program Files\VideoLAN\VLC\vlc.exe", r"C:\Program Files (x86)\VideoLAN\VLC\vlc.exe"]
+        elif sys.platform == 'darwin':
+            paths = ["/Applications/VLC.app/Contents/MacOS/VLC"]
+        for p in paths:
+            if os.path.exists(p): return p
+        return shutil.which("vlc")
+
+    #           TAB 1: VISUAL SORTER
+    def init_visual_tab(self):
+        # 1. Top Controls
+        top_frame = ttk.LabelFrame(self.tab_visual, text="Configuration")
+        top_frame.pack(fill="x", padx=10, pady=5)
+        top_frame.columnconfigure(1, weight=1)
+        top_frame.columnconfigure(3, weight=1)
+
+        ttk.Button(top_frame, text="1. Select Source", command=self.load_images_visual).grid(row=0, column=0, padx=5, pady=5, sticky="w")
+        self.lbl_visual_source = ttk.Label(top_frame, text="No source selected", foreground="gray", width=30, anchor="w")
+        self.lbl_visual_source.grid(row=0, column=1, padx=5, pady=5, sticky="ew")
+
+        ttk.Button(top_frame, text="2. Select Destination", command=self.select_output_folder).grid(row=0, column=2, padx=5, pady=5, sticky="w")
+        self.lbl_visual_output = ttk.Label(top_frame, text="Same as Source (Default)", foreground="gray", width=30, anchor="w")
+        self.lbl_visual_output.grid(row=0, column=3, padx=5, pady=5, sticky="ew")
+
+        self.var_move_related = tk.BooleanVar(value=True)
+        ttk.Checkbutton(top_frame, text="Include Related Files (RAW/XMP/Sidecars)", variable=self.var_move_related).grid(row=1, column=0, columnspan=4, sticky="w", padx=5, pady=(0,5))
+
+        # 2. Main Canvas
+        self.canvas_container = tk.Frame(self.tab_visual, bg="#222")
+        self.canvas_container.pack(fill="both", expand=True, padx=10)
+        
+        self.image_canvas = tk.Canvas(self.canvas_container, bg="#222", highlightthickness=0)
+        self.image_canvas.pack(fill="both", expand=True)
+        
+        # 3. Ribbon
+        ribbon_frame = ttk.Frame(self.tab_visual, height=110)
+        ribbon_frame.pack(fill="x", padx=10, pady=5)
+        
+        self.ribbon_scroll = ttk.Scrollbar(ribbon_frame, orient="horizontal")
+        self.ribbon_scroll.pack(side="bottom", fill="x")
+        
+        self.ribbon_canvas = tk.Canvas(ribbon_frame, height=108, bg="#e0e0e0", xscrollcommand=self.ribbon_scroll.set)
+        self.ribbon_canvas.pack(side="top", fill="x", expand=True)
+        self.ribbon_scroll.config(command=self.ribbon_canvas.xview)
+        
+        self.ribbon_inner = tk.Frame(self.ribbon_canvas, bg="#e0e0e0")
+        self.ribbon_window_id = self.ribbon_canvas.create_window((0,0), window=self.ribbon_inner, anchor="nw")
+        self.ribbon_inner.bind("<Configure>", lambda e: self.ribbon_canvas.configure(scrollregion=self.ribbon_canvas.bbox("all")))
+
+        # 4. Bottom Controls
+        btm_frame = ttk.Frame(self.tab_visual)
+        btm_frame.pack(fill="x", padx=10, pady=10)
+
+        f_nav = ttk.Frame(btm_frame)
+        f_nav.pack(side="left")
+        
+        ttk.Button(f_nav, text="< Prev", command=self.prev_image).pack(side="left")
+        ttk.Button(f_nav, text="Open File (P)", command=self.open_current_file, width=18).pack(side="left", padx=5)
+        ttk.Button(f_nav, text="R (Rename)", command=self.open_rename_dialog, width=10).pack(side="left", padx=5)
+        self.lbl_counter = ttk.Label(f_nav, text="0 / 0", width=10, anchor="center")
+        self.lbl_counter.pack(side="left", padx=5)
+        ttk.Button(f_nav, text="Next >", command=self.next_image).pack(side="left")
+
+        ttk.Button(btm_frame, text="SORT NOW", command=self.run_visual_sort).pack(side="right", padx=(10, 0))
+
+        f_action = ttk.LabelFrame(btm_frame, text="Action")
+        f_action.pack(side="right", padx=10)
+        self.var_visual_action = tk.StringVar(value="move")
+        ttk.Radiobutton(f_action, text="Move", variable=self.var_visual_action, value="move").pack(side="left", padx=5)
+        ttk.Radiobutton(f_action, text="Copy", variable=self.var_visual_action, value="copy").pack(side="left", padx=5)
+
+        f_lbl = ttk.LabelFrame(btm_frame, text="Label")
+        f_lbl.pack(side="right", padx=10)
+        
+        self.var_current_label = tk.StringVar(value="Unmarked")
+        self.colors = {"Green": "#2F8026", "Yellow": "#E5D222", "Red": "#AB0000", "Unmarked": "#e0e0e0"}
+
+        tk.Radiobutton(f_lbl, text="Unmarked", variable=self.var_current_label, value="Unmarked", command=self.save_label, indicatoron=0, width=8).pack(side="left", padx=2)
+        tk.Radiobutton(f_lbl, text="Green", variable=self.var_current_label, value="Green", command=self.save_label, indicatoron=0, width=6, bg=self.colors["Green"], selectcolor=self.colors["Green"]).pack(side="left", padx=2)
+        tk.Radiobutton(f_lbl, text="Yellow", variable=self.var_current_label, value="Yellow", command=self.save_label, indicatoron=0, width=6, bg=self.colors["Yellow"], selectcolor=self.colors["Yellow"]).pack(side="left", padx=2)
+        tk.Radiobutton(f_lbl, text="Trash (Red)", variable=self.var_current_label, value="Red", command=self.save_label, indicatoron=0, width=10, bg=self.colors["Red"], selectcolor=self.colors["Red"]).pack(side="left", padx=2)
+
+        self.bind_events(self.image_canvas)
+
+        self.ext_imgs = {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp", ".tiff"}
+        self.ext_vids = {".mp4", ".mov", ".avi", ".mkv", ".wmv", ".flv", ".webm", ".m4v"}
+
+    # ==========================================
+    #           TAB 2: SMART RENAMER
+    # ==========================================
+    def init_smart_rename_tab(self):
+        # 1. Top Controls
+        top_frame = ttk.LabelFrame(self.tab_renamer, text="Configuration")
+        top_frame.pack(fill="x", padx=10, pady=5)
+        
+        ttk.Button(top_frame, text="Select Source Folder", command=self.load_images_renamer).pack(side="left", padx=5, pady=5)
+        self.lbl_renamer_source = ttk.Label(top_frame, text="No source selected", foreground="gray")
+        self.lbl_renamer_source.pack(side="left", padx=10)
+
+        # 2. Main Canvas
+        self.renamer_canvas_container = tk.Frame(self.tab_renamer, bg="#222")
+        self.renamer_canvas_container.pack(fill="both", expand=True, padx=10)
+        
+        self.renamer_canvas = tk.Canvas(self.renamer_canvas_container, bg="#222", highlightthickness=0)
+        self.renamer_canvas.pack(fill="both", expand=True)
+
+        # 3. Ribbon
+        r_frame = ttk.Frame(self.tab_renamer, height=110)
+        r_frame.pack(fill="x", padx=10, pady=5)
+        
+        self.r_scroll = ttk.Scrollbar(r_frame, orient="horizontal")
+        self.r_scroll.pack(side="bottom", fill="x")
+        
+        self.r_canvas = tk.Canvas(r_frame, height=108, bg="#e0e0e0", xscrollcommand=self.r_scroll.set)
+        self.r_canvas.pack(side="top", fill="x", expand=True)
+        self.r_scroll.config(command=self.r_canvas.xview)
+        
+        self.r_inner = tk.Frame(self.r_canvas, bg="#e0e0e0")
+        self.r_window_id = self.r_canvas.create_window((0,0), window=self.r_inner, anchor="nw")
+        self.r_inner.bind("<Configure>", lambda e: self.r_canvas.configure(scrollregion=self.r_canvas.bbox("all")))
+
+        # 4. Scene Tags (sits just above the group row)
+        f_tags = ttk.LabelFrame(self.tab_renamer, text="Scene Tags")
+        f_tags.pack(fill="x", padx=10)
+        ttk.Label(f_tags, text="Scene number:").pack(side="left", padx=(5, 2), pady=5)
+        self.var_scene_no = tk.StringVar()
+        ttk.Spinbox(f_tags, from_=1, to=999, textvariable=self.var_scene_no, width=5).pack(side="left")
+        ttk.Label(f_tags, text="Sub-scene:").pack(side="left", padx=(20, 2))
+        self.var_sub_no = tk.StringVar(value="1")
+        ttk.Spinbox(f_tags, from_=1, to=999, textvariable=self.var_sub_no, width=5).pack(side="left")
+        ttk.Button(f_tags, text="Tag Clip (Ctrl+Enter)", command=self.tag_subscene).pack(side="left", padx=5)
+        ttk.Button(f_tags, text="Clear", command=self.clear_subscene, width=6).pack(side="left")
+        self.var_good = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f_tags, text="Good (Ctrl+G)", variable=self.var_good, command=self.save_good).pack(side="left", padx=(20, 0))
+        self.lbl_clip_tags = ttk.Label(f_tags, text="", foreground="gray")
+        self.lbl_clip_tags.pack(side="left", padx=15)
+        self.var_scene_no.trace_add("write", lambda *a: self.update_tag_label())
+
+        # 5. Bottom Controls
+        btm_frame = ttk.Frame(self.tab_renamer)
+        btm_frame.pack(fill="x", padx=10, pady=10)
+        
+        # Navigation
+        f_nav = ttk.Frame(btm_frame)
+        f_nav.pack(side="left")
+        ttk.Button(f_nav, text="< Prev", command=self.prev_image_renamer).pack(side="left")
+        ttk.Button(f_nav, text="Open File (P)", command=self.open_current_renamer, width=15).pack(side="left", padx=5)
+        self.lbl_renamer_counter = ttk.Label(f_nav, text="0 / 0", width=10, anchor="center")
+        self.lbl_renamer_counter.pack(side="left", padx=5)
+        ttk.Button(f_nav, text="Next >", command=self.next_image_renamer).pack(side="left")
+
+        # Process Button
+        ttk.Button(btm_frame, text="PROCESS...", command=self.open_group_process_dialog).pack(side="right", padx=(20, 0))
+
+        # Groups
+        f_groups = ttk.LabelFrame(btm_frame, text="Assign to Group")
+        f_groups.pack(side="right", padx=10)
+        
+        self.var_renamer_group = tk.StringVar(value="Unassigned")
+        self.group_colors = {"Unassigned": "#e0e0e0", "Wide": "#82181A", "Medium": "#F3397B", "Close up": "#FFD900", "Insert": "#178236", "BTS": "#0343CE", "Trash": "#555555"}
+
+        tk.Radiobutton(f_groups, text="Unassigned", variable=self.var_renamer_group, value="Unassigned", command=self.save_group, indicatoron=0, width=10).pack(side="left", padx=2)
+        for gname in video_tags.SHOT_GROUPS:
+            text_color = "black" if gname == "Close up" else "white"
+            tk.Radiobutton(f_groups, text=gname, variable=self.var_renamer_group, value=gname, command=self.save_group, indicatoron=0, width=8, bg=self.group_colors[gname], fg=text_color, selectcolor=self.group_colors[gname]).pack(side="left", padx=2)
+
+        self.bind_events(self.renamer_canvas, is_renamer=True)
+
+    def bind_events(self, canvas, is_renamer=False):
+        # Bind generic events to specific canvas
+        canvas.bind("<Configure>", lambda e: self.on_canvas_resize(e, is_renamer))
+        canvas.bind("<MouseWheel>", lambda e: self.on_zoom(e, is_renamer))     
+        canvas.bind("<Button-4>", lambda e: self.on_zoom(e, is_renamer))       
+        canvas.bind("<Button-5>", lambda e: self.on_zoom(e, is_renamer))       
+        canvas.bind("<ButtonPress-1>", self.on_drag_start)
+        canvas.bind("<B1-Motion>", lambda e: self.on_drag_move(e, is_renamer))
+        
+        # Shortcuts (Global)
+        self.root.bind("<p>", lambda e: self.handle_shortcut('p'))
+        self.root.bind("<P>", lambda e: self.handle_shortcut('p'))
+        self.root.bind("<Left>", lambda e: self.handle_shortcut('left'))
+        self.root.bind("<Right>", lambda e: self.handle_shortcut('right'))
+        
+        self.root.bind("<Control-Return>", lambda e: self.handle_shortcut('subscene'))
+        self.root.bind("<Control-g>", lambda e: self.handle_shortcut('good'))
+        self.root.bind("<Control-G>", lambda e: self.handle_shortcut('good'))
+
+        # Grouping Shortcuts (Ctrl+1 to Ctrl+6)
+        for i in range(1, 7):
+            self.root.bind(f"<Control-Key-{i}>", lambda e, n=i: self.handle_shortcut(str(n)))
+
+    def handle_shortcut(self, key):
+        # Don't steal arrow keys or "p" while the user is typing in a box.
+        if key in ('p', 'left', 'right') and isinstance(self.root.focus_get(), (tk.Entry, ttk.Entry, tk.Text)):
+            return
+        current_tab = self.notebook.index(self.notebook.select())
+        if current_tab == 0:
+            if key == 'p': self.open_current_file()
+            elif key == 'left': self.prev_image()
+            elif key == 'right': self.next_image()
+            elif key == '1':
+                self.var_current_label.set("Green")
+                self.save_label()
+            elif key == '2':
+                self.var_current_label.set("Yellow")
+                self.save_label()
+            elif key == '3':
+                self.var_current_label.set("Red")
+                self.save_label()
+        elif current_tab == 1: 
+            if key == 'p': self.open_current_renamer()
+            elif key == 'left': self.prev_image_renamer()
+            elif key == 'right': self.next_image_renamer()
+            elif key == 'subscene': self.tag_subscene()
+            elif key == 'good':
+                self.var_good.set(not self.var_good.get())
+                self.save_good()
+            elif key in ['1', '2', '3', '4', '5', '6']:
+                self.var_renamer_group.set(video_tags.SHOT_GROUPS[int(key) - 1])
+                self.save_group()
+
+    #           TAB 4: HELP
+    def init_help_tab(self):
+        frame = self.tab_help
+        
+        scrollbar = ttk.Scrollbar(frame)
+        scrollbar.pack(side="right", fill="y")
+        
+        text_area = tk.Text(frame, wrap="word", yscrollcommand=scrollbar.set, font=("Arial", 11), padx=10, pady=10)
+        text_area.pack(fill="both", expand=True)
+        scrollbar.config(command=text_area.yview)
+        
+        content = """
+SMART SHOOT ORGANIZER - USER GUIDE
+
+TAB 1: VISUAL SORTER
+-----------------------------------------
+Purpose: Manually review and sort photos into folders or delete bad shots.
+
+Instructions:
+1. Click 'Select Source' to choose your folder.
+2. (Optional) 'Select Destination' if you want sorted folders elsewhere.
+3. Use Arrow Keys or Buttons to navigate.
+4. Mark files:
+   - Green: Moves to 'Green' folder (Good photos).
+   - Yellow: Moves to 'Yellow' folder (Review Later).
+   - Red: Moves to 'Trash' folder. Nothing is ever deleted.
+5. Click 'SORT NOW' and confirm.
+
+Shortcuts:
+- Ctrl + 1: Mark as Green
+- Ctrl + 2: Mark as Yellow
+- Ctrl + 3: Mark as Red (Trash)
+- Left Arrow: Previous Image
+- Right Arrow: Next Image
+- P: Open file in default viewer (or VLC for video)
+- R: Rename current file
+- Scroll Wheel: Zoom In/Out
+- Click & Drag: Pan zoomed image
+
+TAB 2: SMART GROUP & RENAMER
+-----------------------------------------
+Purpose: Tag one scene's clips and sort them into shot folders.
+
+Instructions:
+1. Select Source Folder (one folder = one scene).
+2. Type the Scene number.
+3. (Optional) Set a Sub-scene number and click 'Tag Clip'. Tick 'Good' for good takes.
+4. Put each clip in a group: Wide, Medium, Close up, Insert, BTS, Trash.
+5. Click 'PROCESS', check the summary, then Continue.
+
+What happens:
+- MP4 files get tags inside the file, for Premiere Pro:
+    Scene    = scene01
+    Shot     = the group name
+    Log Note = scene01_subScene01
+    Good     = ticked for good takes
+- Grouped files move into a folder named after the group.
+- Files without a group stay where they are (MP4s still get the Scene tag).
+- Trash is an ordinary folder. Nothing is deleted.
+- XML files are left alone. Existing files are never overwritten.
+- Tick 'Rename' to name files scene01_001_Camera.
+
+Tag clips BEFORE importing them into Premiere. ExifTool must be installed.
+
+Shortcuts:
+- Ctrl + 1 to 6: Wide, Medium, Close up, Insert, BTS, Trash
+- Ctrl + Enter: Tag clip with the sub-scene
+- Ctrl + G: Tick or untick Good
+- Left/Right/P: Navigation and Open
+
+TAB 3: SEQUENCE SORTER
+-----------------------------------------
+Purpose: For photographers who write down shorthand shot numbers (e.g., 1210, 11, 12).
+
+Instructions:
+1. Select Source Folder.
+2. Paste shorthand sequence: "1210,1,5, 67, 347, 4728".
+3. App interprets as: 1210, 1211, 1215, 1267, 1347, 4728.
+4. Set Prefix (IMG_) and Extensions (JPG,CR2,ARW).
+5. Click Process to copy/move those specific files.
+
+GENERAL NOTES
+-----------------------------------------
+- The app never deletes your files and never replaces a file with the same name.
+- 'Undo Last Move' puts moved or renamed files back. Copies and tags stay.
+- Video Support: Videos play in external player (VLC recommended).
+- Related Files: If enabled, sorting a JPG will also move the matching RAW/XMP file.
+
+Credits:
+-----------------------------------------
+- Originally developed by Musaib Bin Bashir (TFPS)
+- Metadata Editing by Chand Aalam
+"""
+        text_area.insert("1.0", content)
+        text_area.config(state="disabled") # Read-only
+
+    # ==========================================
+    #       SMART RENAMER LOGIC
+    # ==========================================
+    def load_images_renamer(self):
+        folder = filedialog.askdirectory()
+        if not folder: return
+        self.var_scene_no.set("")
+        self.load_renamer_folder(folder)
+
+    def load_renamer_folder(self, folder):
+        self.renamer_source_dir = folder
+        self.lbl_renamer_source.config(text=folder)
+
+        valid_exts = self.ext_imgs.union(self.ext_vids)
+        try:
+            files = [f for f in os.listdir(folder)
+                     if os.path.splitext(f)[1].lower() in valid_exts and video_tags.TEMP_MARKER not in f
+                     and os.path.isfile(os.path.join(folder, f))]
+            files.sort()
+            self.renamer_files = files
+        except Exception as e:
+            messagebox.showerror("Error", str(e))
+            return
+
+        self.file_groups = {}
+        self.file_subscenes = {}
+        self.file_good = {}
+        self.var_good.set(False)
+        self.saved_tags = {}
+        self.current_renamer_index = 0
+        self.ribbon_widgets_renamer = {}
+        self.renamer_generation += 1
+
+        for w in self.r_inner.winfo_children(): w.destroy()
+
+        if self.renamer_files:
+            self.show_image_renamer()
+            threading.Thread(target=self.generate_thumbnails_renamer_thread, args=(self.renamer_generation,), daemon=True).start()
+            self.load_saved_tags()
+        else:
+            self.pil_image_raw = None
+            self.lbl_renamer_counter.config(text="0 / 0")
+            self.var_renamer_group.set("Unassigned")
+            self.lbl_clip_tags.config(text="")
+            self.renamer_canvas.delete("all")
+            self.renamer_canvas.create_text(400, 300, text="No Media Found", fill="white")
+
+    def load_saved_tags(self):
+        """Read tags already inside the MP4s, without freezing the window."""
+        paths = {os.path.join(self.renamer_source_dir, f): f for f in self.renamer_files if video_tags.is_taggable(f)}
+        if not paths or not self.exiftool_path: return
+        generation = self.renamer_generation
+        results = queue.Queue()
+
+        def work():
+            try: results.put(video_tags.read_tags(self.exiftool_path, list(paths)))
+            except Exception: results.put({})
+
+        def poll():
+            if generation != self.renamer_generation: return
+            if results.empty():
+                self.root.after(100, poll)
+                return
+            self.saved_tags = {paths[p]: t for p, t in results.get().items()}
+            # Pre-fill the scene number if these clips were tagged before.
+            scenes = {t["scene"] for t in self.saved_tags.values() if t["scene"]}
+            if not self.var_scene_no.get() and len(scenes) == 1:
+                number = scenes.pop().replace("scene", "", 1)
+                if number.isdigit(): self.var_scene_no.set(str(int(number)))
+            for name, item in self.ribbon_widgets_renamer.items():
+                item.set_good(self.is_good(name))
+            self.update_tag_label()
+
+        threading.Thread(target=work, daemon=True).start()
+        poll()
+
+    # --- Scene / sub-scene tags ---
+    def get_number(self, var):
+        text = var.get().strip()
+        return int(text) if text.isdecimal() and int(text) > 0 else None
+
+    def tag_subscene(self):
+        if not self.renamer_files: return
+        fname = self.renamer_files[self.current_renamer_index]
+        if not video_tags.is_taggable(fname):
+            messagebox.showinfo("Info", "Only MP4 files can be tagged.")
+            return
+        number = self.get_number(self.var_sub_no)
+        if not number:
+            messagebox.showerror("Error", "Enter a sub-scene number (1 or higher).")
+            return
+        self.file_subscenes[fname] = number
+        self.update_tag_label()
+
+    def clear_subscene(self):
+        if not self.renamer_files: return
+        fname = self.renamer_files[self.current_renamer_index]
+        if video_tags.is_taggable(fname):
+            self.file_subscenes[fname] = 0
+            self.update_tag_label()
+
+    def is_good(self, fname):
+        if fname in self.file_good: return self.file_good[fname]
+        return self.saved_tags.get(fname, {}).get("good") == "True"
+
+    def save_good(self):
+        if not self.renamer_files: return
+        fname = self.renamer_files[self.current_renamer_index]
+        if not video_tags.is_taggable(fname):
+            self.var_good.set(False)
+            messagebox.showinfo("Info", "Only MP4 files can be tagged.")
+            return
+        self.file_good[fname] = self.var_good.get()
+        if fname in self.ribbon_widgets_renamer:
+            self.ribbon_widgets_renamer[fname].set_good(self.var_good.get())
+
+    def update_tag_label(self):
+        if not self.renamer_files:
+            self.lbl_clip_tags.config(text="")
+            return
+        fname = self.renamer_files[self.current_renamer_index]
+        parts = []
+        if fname in self.file_subscenes:
+            number = self.file_subscenes[fname]
+            scene = self.get_number(self.var_scene_no)
+            if not number: parts.append("Sub-scene: will be removed")
+            elif scene: parts.append("New: " + video_tags.subscene_label(scene, number))
+            else: parts.append(f"New: sub-scene {number} (enter scene number)")
+        self.var_good.set(self.is_good(fname))
+        saved = self.saved_tags.get(fname, {})
+        in_file = [saved[k] for k in ("scene", "shot", "subscene") if saved.get(k)]
+        if saved.get("good") == "True": in_file.append("Good")
+        if in_file: parts.append("In file: " + " | ".join(in_file))
+        self.lbl_clip_tags.config(text="     ".join(parts))
+
+    def show_image_renamer(self):
+        if not self.renamer_files: return
+        
+        filename = self.renamer_files[self.current_renamer_index]
+        self.lbl_renamer_counter.config(text=f"{self.current_renamer_index + 1} / {len(self.renamer_files)}")
+        
+        grp = self.file_groups.get(filename, "Unassigned")
+        self.var_renamer_group.set(grp)
+        
+        # Highlight Ribbon
+        self.highlight_ribbon(self.ribbon_widgets_renamer, filename)
+        if filename in self.ribbon_widgets_renamer:
+             self.ensure_ribbon_visible(self.ribbon_widgets_renamer[filename], self.r_canvas, self.r_inner)
+
+        self.display_media_on_canvas(self.renamer_canvas, self.renamer_source_dir, filename)
+        self.update_tag_label()
+
+    def save_group(self):
+        if not self.renamer_files: return
+        fname = self.renamer_files[self.current_renamer_index]
+        grp = self.var_renamer_group.get()
+        self.file_groups[fname] = grp
+        
+        # Update Ribbon Color
+        if fname in self.ribbon_widgets_renamer:
+            color = self.group_colors.get(grp, "#e0e0e0")
+            self.ribbon_widgets_renamer[fname].set_color(color)
+
+    def prev_image_renamer(self):
+        if self.current_renamer_index > 0:
+            self.current_renamer_index -= 1
+            self.show_image_renamer()
+
+    def next_image_renamer(self):
+        if self.current_renamer_index < len(self.renamer_files) - 1:
+            self.current_renamer_index += 1
+            self.show_image_renamer()
+
+    def open_current_renamer(self):
+        if not self.renamer_files: return
+        fname = self.renamer_files[self.current_renamer_index]
+        self.open_file_external(self.renamer_source_dir, fname)
+
+    def open_group_process_dialog(self):
+        if not self.renamer_files:
+            messagebox.showinfo("Info", "Select a source folder first.")
+            return
+        scene = self.get_number(self.var_scene_no)
+        if not scene:
+            messagebox.showerror("Error", "Enter the scene number first.")
+            return
+        has_mp4 = any(video_tags.is_taggable(f) for f in self.renamer_files)
+        self.exiftool_path = self.exiftool_path or video_tags.find_exiftool()
+        if has_mp4 and not self.exiftool_path:
+            messagebox.showerror("ExifTool not found", "ExifTool is needed to tag videos.\nInstall it with:\nwinget install OliverBetz.ExifTool")
+            return
+
+        names = self.renamer_files
+        unassigned = [f for f in names if self.file_groups.get(f, "Unassigned") == "Unassigned"]
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Check before processing")
+        dlg.geometry("520x520")
+        dlg.transient(self.root)
+
+        lines = [f"Scene: {video_tags.scene_label(scene)}", f"Folder: {self.renamer_source_dir}", ""]
+        for group in video_tags.SHOT_GROUPS:
+            count = sum(1 for f in names if self.file_groups.get(f) == group)
+            if count: lines.append(f"{group}: {count} file(s) will move to the '{group}' folder")
+        subs = sum(1 for f in names if f in self.file_subscenes)
+        if subs: lines.append(f"Sub-scene changes: {subs} clip(s)")
+        goods = sum(1 for f in names if video_tags.is_taggable(f) and self.is_good(f))
+        if goods: lines.append(f"Marked Good: {goods} clip(s)")
+        if unassigned:
+            lines += ["", f"REMINDER: {len(unassigned)} file(s) have no group.",
+                      "They will stay where they are (MP4s still get the scene tag):"]
+            lines += [f"   {f}" for f in unassigned]
+
+        f_options = ttk.Frame(dlg)
+        f_options.pack(side="bottom", fill="x", padx=10, pady=10)
+        var_rename = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f_options, text=f"Rename grouped files ({video_tags.scene_label(scene)}_001_Camera)", variable=var_rename).pack(anchor="w")
+        f_cam = ttk.Frame(f_options)
+        f_cam.pack(anchor="w", pady=5)
+        ttk.Label(f_cam, text="Camera name for renaming (blank = from file):").pack(side="left")
+        e_cam = ttk.Entry(f_cam, width=15)
+        e_cam.pack(side="left", padx=5)
+
+        text = tk.Text(dlg, wrap="word", font=("Arial", 10), padx=10, pady=10)
+        text.pack(fill="both", expand=True, padx=10, pady=(10, 0))
+        text.insert("1.0", "\n".join(lines))
+        text.config(state="disabled")
+
+        def proceed():
+            rename = var_rename.get()
+            manual_cam = e_cam.get().strip()
+            if self.process_groups(scene, rename, manual_cam, dlg):
+                return
+            dlg.grab_set()
+
+        f_buttons = ttk.Frame(f_options)
+        f_buttons.pack(fill="x", pady=(5, 0))
+        ttk.Button(f_buttons, text="Continue", command=proceed).pack(side="right")
+        ttk.Button(f_buttons, text="Go back", command=dlg.destroy).pack(side="right", padx=5)
+        dlg.grab_set()
+
+    def process_groups(self, scene, rename, manual_cam, summary):
+        folder = self.renamer_source_dir
+        files = list(self.renamer_files)
+        cameras = {}
+        if rename:
+            # Number files in the order they were shot.
+            files.sort(key=lambda f: self.get_date_taken(os.path.join(folder, f)))
+            videos = [os.path.join(folder, f) for f in files if video_tags.is_taggable(f)]
+            video_info = video_tags.read_tags(self.exiftool_path, videos) if videos else {}
+            for f in files:
+                path = os.path.join(folder, f)
+                cameras[f] = manual_cam or video_info.get(path, {}).get("camera") or self.get_camera_model(path) or ""
+        plan = video_tags.build_plan(folder, files, self.file_groups, scene, self.file_subscenes, rename, cameras, self.file_good)
+        tagged = sum(1 for item in plan if item["tags"] and not item["problem"])
+        moved = sum(1 for item in plan if item["target"] and not item["problem"])
+        if not self.confirm(f"{tagged} file(s) will be tagged and {moved} file(s) will be moved.", summary):
+            return False
+        summary.destroy()
+        batch = self.journal.start(f"Process in {folder}")
+        self.renamer_generation += 1  # stop thumbnail loading so no clip is held open
+
+        progress = tk.Toplevel(self.root)
+        progress.title("Processing")
+        progress.geometry("420x120")
+        progress.transient(self.root)
+        progress.protocol("WM_DELETE_WINDOW", lambda: None)
+        lbl = ttk.Label(progress, text="Starting...")
+        lbl.pack(pady=15)
+        bar = ttk.Progressbar(progress, length=360, maximum=max(len(plan), 1))
+        bar.pack()
+        progress.grab_set()
+        self.tagging_busy = True
+        messages = queue.Queue()
+
+        def work():
+            try:
+                result = video_tags.run_plan(self.exiftool_path, folder, plan,
+                                             lambda *step: messages.put(("step", step)),
+                                             lambda old, new: self.journal.add(batch, old, new))
+            except Exception as e:
+                result = (0, [("Processing", str(e))])
+            messages.put(("done", result))
+
+        def poll():
+            while not messages.empty():
+                kind, data = messages.get()
+                if kind == "step":
+                    index, total, name = data
+                    bar["value"] = index
+                    lbl.config(text=f"{index + 1} / {total}: {name}")
+                else:
+                    self.tagging_busy = False
+                    progress.destroy()
+                    self.show_process_result(*data)
+                    return
+            self.root.after(100, poll)
+
+        threading.Thread(target=work, daemon=True).start()
+        poll()
+        return True
+
+    def show_process_result(self, done, failures):
+        self.report("Process", f"Processed {done} file(s).", failures)
+        self.load_renamer_folder(self.renamer_source_dir)
+
+    def confirm(self, message, parent=None):
+        """Second check before files change. "No" is the default button."""
+        return messagebox.askyesno("Are you sure?", message + "\n\nAre you sure?",
+                                   default="no", icon="warning", parent=parent or self.root)
+
+    def undo_last_move(self):
+        if self.tagging_busy:
+            messagebox.showwarning("Please wait", "Files are still being processed.")
+            return
+        batch = self.journal.last()
+        if not batch:
+            messagebox.showinfo("Undo", "There is nothing to undo.")
+            return
+        if not self.confirm(f"Put {len(batch['moves'])} file(s) back?\n\n{batch['label']}\n({batch['time']})\n\n"
+                            "Tags stay inside the videos. Groups you have not processed will be cleared."):
+            return
+        self.visual_generation += 1
+        self.renamer_generation += 1
+        try:
+            restored, failures = self.journal.undo_last()
+        except OSError as e:
+            messagebox.showerror("Undo", str(e))
+            return
+        self.report("Undo", f"Put back {restored} file(s).", failures)
+        if os.path.isdir(self.renamer_source_dir): self.load_renamer_folder(self.renamer_source_dir)
+        if os.path.isdir(self.visual_source_dir): self.refresh_file_list()
+
+    def report(self, title, summary, failures):
+        if not failures:
+            messagebox.showinfo(title, summary)
+            return
+        shown = "\n".join(f"{name}: {reason}" for name, reason in failures[:12])
+        if len(failures) > 12: shown += f"\n...and {len(failures) - 12} more"
+        messagebox.showwarning(title, f"{summary}\n{len(failures)} left as they were:\n\n{shown}")
+
+    def on_close(self):
+        if self.tagging_busy:
+            messagebox.showwarning("Please wait", "Videos are still being processed.")
+            return
+        self.root.destroy()
+
+    # Helpers for Renamer 
+    def get_date_taken(self, filepath):
+        """ Returns datetime object. Tries EXIF, falls back to file mod time. """
+        if HAS_PIL:
+            try:
+                img = Image.open(filepath)
+                exif = img.getexif()
+                if exif:
+                    # Tags: 36867 (DateTimeOriginal), 306 (DateTime)
+                    date_str = exif.get(36867) or exif.get(306)
+                    if date_str:
+                        return datetime.strptime(date_str, "%Y:%m:%d %H:%M:%S")
+            except: pass
+        return datetime.fromtimestamp(os.path.getmtime(filepath))
+
+    def get_camera_model(self, filepath):
+        """ Tries to extract camera model from EXIF """
+        if HAS_PIL:
+            try:
+                img = Image.open(filepath)
+                exif = img.getexif()
+                if exif:
+                    # Tag 272 is Model
+                    model = exif.get(272)
+                    if model: return str(model).strip()
+            except: pass
+        return None
+
+    def generate_thumbnails_renamer_thread(self, generation):
+        size = (112, 84)
+        for idx, filename in enumerate(list(self.renamer_files)):
+            if generation != self.renamer_generation: return
+            filepath = os.path.join(self.renamer_source_dir, filename)
+            thumb = self.create_thumbnail(filepath, size)
+            if thumb:
+                self.root.after(10, self.add_renamer_ribbon_item, generation, idx, filename, thumb)
+            if idx % 5 == 0: time.sleep(0.01)
+
+    def add_renamer_ribbon_item(self, generation, idx, filename, thumb):
+        if generation != self.renamer_generation: return
+        color = self.group_colors[self.file_groups.get(filename, "Unassigned")]
+        f = RibbonItem(self.r_inner, thumb, color, lambda: self.jump_to_renamer_file(filename))
+        f.pack(side="left", padx=1)
+        f.set_good(self.is_good(filename))
+        self.ribbon_widgets_renamer[filename] = f
+        if filename == self.renamer_files[self.current_renamer_index]:
+            f.set_selected(True)
+            self.ensure_ribbon_visible(f, self.r_canvas, self.r_inner)
+
+    def jump_to_renamer_file(self, filename):
+        if filename in self.renamer_files:
+            self.current_renamer_index = self.renamer_files.index(filename)
+            self.show_image_renamer()
+
+    #       SHARED / COMMON HELPERS
+    def create_thumbnail(self, filepath, size):
+        """Returns a Pillow image; the window turns it into a picture."""
+        ext = os.path.splitext(filepath)[1].lower()
+        if ext in self.ext_imgs and HAS_PIL:
+            try:
+                img = Image.open(filepath)
+                img.thumbnail(size)
+                return img.convert("RGB")
+            except: pass
+        elif ext in self.ext_vids:
+            if HAS_CV2:
+                try:
+                    cap = cv2.VideoCapture(filepath)
+                    cap.set(cv2.CAP_PROP_POS_MSEC, 1000)
+                    ret, frame = cap.read()
+                    cap.release()
+                    if ret:
+                        frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                        img = Image.fromarray(frame)
+                        img.thumbnail(size)
+                        draw = ImageDraw.Draw(img)
+                        x, y = img.width // 2, img.height // 2
+                        draw.polygon([(x - 8, y - 11), (x - 8, y + 11), (x + 12, y)], fill="white", outline="black")
+                        return img
+                except: pass
+
+            if HAS_PIL:
+                base = Image.new('RGB', size, color='#333')
+                draw = ImageDraw.Draw(base)
+                draw.text((10, 20), "VIDEO", fill="white")
+                return base
+        return None
+
+    def display_media_on_canvas(self, canvas, folder, filename):
+        # Reset Scale
+        self.img_scale = 1.0
+        self.img_pos_x = 0
+        self.img_pos_y = 0
+        
+        filepath = os.path.join(folder, filename)
+        ext = os.path.splitext(filename)[1].lower()
+        canvas.delete("all")
+        
+        loaded_pil = None
+        is_video = False
+
+        if ext in self.ext_imgs and HAS_PIL:
+            try:
+                loaded_pil = Image.open(filepath)
+                try: loaded_pil = ImageOps.exif_transpose(loaded_pil)
+                except: pass
+            except: pass
+        elif ext in self.ext_vids:
+            is_video = True
+            if HAS_CV2:
+                try:
+                    cap = cv2.VideoCapture(filepath)
+                    ret, frame = cap.read()
+                    cap.release()
+                    if ret:
+                        frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                        loaded_pil = Image.fromarray(frame)
+                except: pass
+
+        self.pil_image_raw = loaded_pil
+        if self.pil_image_raw:
+            self.draw_canvas_image(canvas)
+            if is_video: self.draw_video_overlay(canvas, filename)
+            self.draw_filename_overlay(canvas, filename)
+        elif is_video:
+            self.draw_video_placeholder(canvas, filename)
+        else:
+            self.draw_placeholder(canvas, f"Cannot preview: {filename}")
+
+    def draw_canvas_image(self, canvas):
+        if not self.pil_image_raw: return
+        cw = canvas.winfo_width()
+        ch = canvas.winfo_height()
+        iw, ih = self.pil_image_raw.size
+        if iw == 0 or ih == 0: return
+
+        ratio = min(cw/iw, ch/ih)
+        final_scale = ratio * self.img_scale
+        new_w, new_h = int(iw * final_scale), int(ih * final_scale)
+        
+        try:
+            resized = self.pil_image_raw.resize((new_w, new_h), Image.Resampling.BILINEAR)
+            self.tk_image = ImageTk.PhotoImage(resized)
+            cx = cw // 2 + self.img_pos_x
+            cy = ch // 2 + self.img_pos_y
+            canvas.create_image(cx, cy, image=self.tk_image)
+        except: pass
+
+    def on_zoom(self, event, is_renamer=False):
+        if not self.pil_image_raw: return
+        if event.num == 5 or event.delta < 0: factor = 0.9
+        else: factor = 1.1
+        self.img_scale *= factor
+        if self.img_scale < 0.1: self.img_scale = 0.1
+        if self.img_scale > 10.0: self.img_scale = 10.0
+        
+        canvas = self.renamer_canvas if is_renamer else self.image_canvas
+        canvas.delete("all")
+        self.draw_canvas_image(canvas)
+        
+        # Redraw Overlays
+        files = self.renamer_files if is_renamer else self.image_files
+        idx = self.current_renamer_index if is_renamer else self.current_image_index
+        if files:
+            fname = files[idx]
+            ext = os.path.splitext(fname)[1].lower()
+            if ext in self.ext_vids: self.draw_video_overlay(canvas, fname)
+            self.draw_filename_overlay(canvas, fname)
+
+    def on_drag_start(self, event):
+        self._drag_start_x = event.x
+        self._drag_start_y = event.y
+
+    def on_drag_move(self, event, is_renamer=False):
+        if not self.pil_image_raw: return
+        dx = event.x - self._drag_start_x
+        dy = event.y - self._drag_start_y
+        self.img_pos_x += dx
+        self.img_pos_y += dy
+        self._drag_start_x = event.x
+        self._drag_start_y = event.y
+        
+        canvas = self.renamer_canvas if is_renamer else self.image_canvas
+        canvas.delete("all")
+        self.draw_canvas_image(canvas)
+
+    def on_canvas_resize(self, event, is_renamer=False):
+        if self.pil_image_raw:
+            canvas = self.renamer_canvas if is_renamer else self.image_canvas
+            self.draw_canvas_image(canvas)
+
+    def draw_video_overlay(self, canvas, filename):
+        cw, ch = canvas.winfo_width(), canvas.winfo_height()
+        cx = cw // 2 + self.img_pos_x
+        cy = ch // 2 + self.img_pos_y
+        canvas.create_oval(cx-50, cy-50, cx+50, cy+50, outline="white", width=4, fill="#000000", stipple="gray25")
+        canvas.create_polygon(cx-15, cy-25, cx-15, cy+25, cx+30, cy, fill="white")
+        canvas.create_text(cw/2, ch - 50, text=f"[VIDEO] {filename}", fill="white", font=("Arial", 14, "bold"))
+
+    def draw_filename_overlay(self, canvas, text):
+        canvas.create_rectangle(10, 10, 15 + len(text)*8, 35, fill="#000000", stipple="gray50", outline="")
+        canvas.create_text(15, 22, text=text, fill="white", anchor="w", font=("Arial", 10, "bold"))
+
+    def draw_video_placeholder(self, canvas, filename):
+        cw, ch = canvas.winfo_width(), canvas.winfo_height()
+        cx, cy = cw//2, ch//2
+        canvas.create_oval(cx-60, cy-60, cx+60, cy+60, outline="white", width=4)
+        canvas.create_polygon(cx-15, cy-30, cx-15, cy+30, cx+35, cy, fill="white")
+        canvas.create_text(cx, cy+90, text=f"[VIDEO] {filename}", fill="white", font=("Arial", 12))
+        canvas.create_text(cx, cy+115, text="Press 'P' to Open", fill="#aaa")
+
+    def draw_placeholder(self, canvas, text):
+        canvas.delete("all")
+        cw, ch = canvas.winfo_width(), canvas.winfo_height()
+        canvas.create_text(cw//2, ch//2, text=text, fill="white")
+
+    def open_file_external(self, folder, filename):
+        fpath = os.path.abspath(os.path.join(folder, filename))
+        ext = os.path.splitext(filename)[1].lower()
+        try:
+            if ext in self.ext_imgs:
+                if os.name == 'nt': os.startfile(fpath)
+                elif sys.platform == 'darwin': subprocess.call(['open', fpath])
+                else: subprocess.call(['xdg-open', fpath])
+            elif ext in self.ext_vids and self.vlc_path:
+                subprocess.Popen([self.vlc_path, fpath])
+            else:
+                if os.name == 'nt': os.startfile(fpath)
+                elif sys.platform == 'darwin': subprocess.call(['open', fpath])
+                else: subprocess.call(['xdg-open', fpath])
+        except Exception as e:
+            messagebox.showerror("Error", str(e))
+
+    def highlight_ribbon(self, items, filename):
+        for name, item in items.items():
+            item.set_selected(name == filename)
+
+    def ensure_ribbon_visible(self, widget, canvas, inner):
+        try:
+            inner.update_idletasks()
+            x1 = widget.winfo_x()
+            cw = canvas.winfo_width()
+            iw = inner.winfo_width()
+            if iw <= cw: return
+            want_x = x1 - cw/2 + widget.winfo_width()/2
+            pct = want_x / iw
+            canvas.xview_moveto(pct)
+        except: pass
+
+    #       VISUAL SORTER (TAB 1) LOGIC
+    def load_images_visual(self):
+        folder = filedialog.askdirectory()
+        if not folder: return
+        self.visual_source_dir = folder
+        self.lbl_visual_source.config(text=folder)
+        if not self.visual_output_dir: self.lbl_visual_output.config(text="Same as Source (Default)")
+        self.refresh_file_list()
+
+    def select_output_folder(self):
+        folder = filedialog.askdirectory()
+        if folder:
+            self.visual_output_dir = folder
+            self.lbl_visual_output.config(text=folder)
+
+    def refresh_file_list(self):
+        if not self.visual_source_dir: return
+        valid_exts = self.ext_imgs.union(self.ext_vids)
+        try:
+            files = [f for f in os.listdir(self.visual_source_dir) if os.path.splitext(f)[1].lower() in valid_exts]
+            files.sort()
+            self.image_files = files
+        except Exception as e:
+            messagebox.showerror("Error", str(e))
+            return
+        self.file_labels = {}
+        self.file_renames_sorted = {}
+        self.current_image_index = 0
+        self.ribbon_widgets = {}
+        self.visual_generation += 1
+        for w in self.ribbon_inner.winfo_children(): w.destroy()
+        if self.image_files:
+            self.show_image()
+            threading.Thread(target=self.generate_thumbnails_thread, args=(self.visual_generation,), daemon=True).start()
+        else:
+            self.pil_image_raw = None
+            self.lbl_counter.config(text="0 / 0")
+            self.image_canvas.delete("all")
+            self.image_canvas.create_text(400, 300, text="No Media Found", fill="white")
+
+    def show_image(self):
+        if not self.image_files: return
+        filename = self.image_files[self.current_image_index]
+        self.lbl_counter.config(text=f"{self.current_image_index + 1} / {len(self.image_files)}")
+        self.var_current_label.set(self.file_labels.get(filename, "Unmarked"))
+        self.highlight_ribbon(self.ribbon_widgets, filename)
+        if filename in self.ribbon_widgets:
+             self.ensure_ribbon_visible(self.ribbon_widgets[filename], self.ribbon_canvas, self.ribbon_inner)
+        self.display_media_on_canvas(self.image_canvas, self.visual_source_dir, filename)
+
+    def prev_image(self):
+        if self.current_image_index > 0:
+            self.current_image_index -= 1
+            self.show_image()
+
+    def next_image(self):
+        if self.current_image_index < len(self.image_files) - 1:
+            self.current_image_index += 1
+            self.show_image()
+            
+    def open_current_file(self):
+        if not self.image_files: return
+        fname = self.image_files[self.current_image_index]
+        self.open_file_external(self.visual_source_dir, fname)
+
+    def save_label(self):
+        if not self.image_files: return
+        fname = self.image_files[self.current_image_index]
+        lbl = self.var_current_label.get()
+        self.file_labels[fname] = lbl
+        if fname in self.ribbon_widgets:
+            color = self.colors.get(lbl, "#e0e0e0")
+            self.ribbon_widgets[fname].set_color(color)
+
+    def generate_thumbnails_thread(self, generation):
+        size = (112, 84)
+        for idx, filename in enumerate(list(self.image_files)):
+            if generation != self.visual_generation: return
+            filepath = os.path.join(self.visual_source_dir, filename)
+            thumb = self.create_thumbnail(filepath, size)
+            if thumb:
+                self.root.after(10, self.add_ribbon_item, generation, idx, filename, thumb)
+            if idx % 5 == 0: time.sleep(0.01)
+
+    def add_ribbon_item(self, generation, idx, filename, thumb):
+        if generation != self.visual_generation: return
+        color = self.colors[self.file_labels.get(filename, "Unmarked")]
+        f = RibbonItem(self.ribbon_inner, thumb, color, lambda: self.jump_to_file(filename))
+        f.pack(side="left", padx=1)
+        self.ribbon_widgets[filename] = f
+        if filename == self.image_files[self.current_image_index]:
+            f.set_selected(True)
+            self.ensure_ribbon_visible(f, self.ribbon_canvas, self.ribbon_inner)
+
+    def jump_to_file(self, filename):
+        if filename in self.image_files:
+            self.current_image_index = self.image_files.index(filename)
+            self.show_image()
+            
+    def open_rename_dialog(self):
+        if not self.image_files: return
+        fname = self.image_files[self.current_image_index]
+        base, ext = os.path.splitext(fname)
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Rename File")
+        dlg.geometry("400x350")
+        ttk.Label(dlg, text=f"Current: {fname}", font=("Arial", 10, "bold")).pack(pady=10)
+        f_inputs = ttk.Frame(dlg)
+        f_inputs.pack(pady=5)
+        ttk.Label(f_inputs, text="Prefix:").grid(row=0, column=0)
+        e_prefix = ttk.Entry(f_inputs, width=15)
+        e_prefix.grid(row=0, column=1, padx=5)
+        ttk.Label(f_inputs, text="Name:").grid(row=1, column=0)
+        e_base = ttk.Entry(f_inputs, width=25)
+        e_base.insert(0, base)
+        e_base.grid(row=1, column=1, padx=5, pady=5)
+        ttk.Label(f_inputs, text="Suffix:").grid(row=2, column=0)
+        e_suffix = ttk.Entry(f_inputs, width=15)
+        e_suffix.grid(row=2, column=1, padx=5)
+        var_mode = tk.StringVar(value="original")
+        f_opts = ttk.LabelFrame(dlg, text="Apply To")
+        f_opts.pack(fill="x", padx=20, pady=10)
+        ttk.Radiobutton(f_opts, text="Rename Original File (Immediately)", variable=var_mode, value="original").pack(anchor="w", padx=10, pady=2)
+        ttk.Radiobutton(f_opts, text="Rename Sorted File Only (On Sort)", variable=var_mode, value="sorted").pack(anchor="w", padx=10, pady=2)
+        def do_rename():
+            new_name_base = e_prefix.get() + e_base.get() + e_suffix.get()
+            new_full_name = new_name_base + ext
+            if var_mode.get() == "original":
+                src = os.path.join(self.visual_source_dir, fname)
+                dst = os.path.join(self.visual_source_dir, new_full_name)
+                try:
+                    batch = self.journal.start(f"Rename of {fname}")
+                    safe_files.move_no_overwrite(src, dst)
+                    self.journal.add(batch, src, dst)
+                    self.image_files[self.current_image_index] = new_full_name
+                    if fname in self.file_labels: self.file_labels[new_full_name] = self.file_labels.pop(fname)
+                    if fname in self.ribbon_widgets: self.ribbon_widgets[new_full_name] = self.ribbon_widgets.pop(fname)
+                    self.show_image() 
+                    dlg.destroy()
+                except Exception as e: messagebox.showerror("Rename Error", str(e))
+            else:
+                self.file_renames_sorted[fname] = new_full_name
+                self.show_image()
+                dlg.destroy()
+        ttk.Button(dlg, text="Apply Rename", command=do_rename).pack(pady=10)
+
+    def run_visual_sort(self):
+        if not self.visual_source_dir: return
+        out_root = self.visual_output_dir if self.visual_output_dir else self.visual_source_dir
+        action = self.var_visual_action.get()
+        labels = {f: l for f, l in self.file_labels.items() if l != "Unmarked"}
+        if not labels:
+            messagebox.showinfo("Sort Now", "No files are marked yet.")
+            return
+        red = sum(1 for l in labels.values() if l == "Red")
+        message = f"{len(labels) - red} Green/Yellow file(s) will be {'moved' if action == 'move' else 'copied'}."
+        if red: message += f"\n{red} Red file(s) will be moved to the Trash folder."
+        if not self.confirm(message): return
+        self.visual_generation += 1  # stop thumbnail loading so no file is held open
+        try:
+            done, failures = safe_files.sort_labelled(
+                self.visual_source_dir, out_root, labels, self.file_renames_sorted, action,
+                self.var_move_related.get(), self.ext_imgs | self.ext_vids, self.journal)
+        except OSError as e:
+            messagebox.showerror("Sort Now", str(e))
+            return
+        self.report("Sort Complete", f"Processed {done} file(s).", failures)
+        self.refresh_file_list()
+
+    #           TAB 3: SEQUENCE SORTER
+    def init_sequence_tab(self):
+        frame = self.tab_sequence
+        ttk.Label(frame, text="Source Folder:").pack(anchor="w", padx=20, pady=(15, 0))
+        f_src = ttk.Frame(frame)
+        f_src.pack(fill="x", padx=20)
+        self.seq_source = tk.StringVar()
+        ttk.Entry(f_src, textvariable=self.seq_source).pack(side="left", fill="x", expand=True)
+        ttk.Button(f_src, text="Browse", command=lambda: self.seq_source.set(filedialog.askdirectory())).pack(side="left")
+        ttk.Label(frame, text="Sequence (e.g. 1210, 211, 15):").pack(anchor="w", padx=20, pady=(10, 0))
+        self.seq_text = tk.Text(frame, height=5, font=("Arial", 10))
+        self.seq_text.pack(fill="x", padx=20, pady=5)
+        opts_frame = ttk.Frame(frame)
+        opts_frame.pack(fill="x", padx=20, pady=5)
+        ttk.Label(opts_frame, text="Prefix (e.g. IMG_):").grid(row=0, column=0, sticky="w")
+        self.seq_prefix_var = tk.StringVar(value="IMG_")
+        ttk.Entry(opts_frame, textvariable=self.seq_prefix_var, width=15).grid(row=1, column=0, sticky="w", padx=(0, 10))
+        ttk.Label(opts_frame, text="Extensions (e.g. JPG,CR2):").grid(row=0, column=1, sticky="w")
+        self.seq_ext_var = tk.StringVar(value="JPG,CR2,MP4,MOV")
+        ttk.Entry(opts_frame, textvariable=self.seq_ext_var, width=25).grid(row=1, column=1, sticky="w")
+        ttk.Label(frame, text="New Folder Name:").pack(anchor="w", padx=20, pady=(10,0))
+        self.seq_target_name = tk.StringVar(value="Selected_Photos")
+        ttk.Entry(frame, textvariable=self.seq_target_name).pack(fill="x", padx=20)
+        self.seq_action_var = tk.StringVar(value="copy")
+        f_act = ttk.Frame(frame)
+        f_act.pack(fill="x", padx=20, pady=10)
+        ttk.Radiobutton(f_act, text="Copy", variable=self.seq_action_var, value="copy").pack(side="left", padx=(0, 20))
+        ttk.Radiobutton(f_act, text="Move", variable=self.seq_action_var, value="move").pack(side="left")
+        ttk.Button(frame, text="Process Sequence", command=self.run_sequence_logic).pack(pady=10)
+        self.seq_log = tk.Text(frame, height=10, state="disabled", bg="#f0f0f0", font=("Consolas", 9))
+        self.seq_log.pack(fill="both", expand=True, padx=20, pady=(0, 10))
+
+    def run_sequence_logic(self):
+        if self.tagging_busy: return
+        source_dir = self.seq_source.get()
+        if not source_dir or not os.path.exists(source_dir): messagebox.showerror("Error", "Please select a valid source folder."); return
+        raw_seq = self.seq_text.get("1.0", "end").strip()
+        if not raw_seq: messagebox.showerror("Error", "Please enter a number sequence."); return
+        prefix = self.seq_prefix_var.get().strip()
+        exts = [e.strip().replace(".", "") for e in self.seq_ext_var.get().split(",") if e.strip()]
+        target_dir = os.path.join(source_dir, self.seq_target_name.get().strip())
+        action = self.seq_action_var.get()
+
+        numbers = [x.strip() for x in raw_seq.replace("\n", ",").split(",") if x.strip()]
+        last_full = ""
+        wanted = []
+        for num_str in numbers:
+            if last_full and len(num_str) < len(last_full): last_full = last_full[:len(last_full) - len(num_str)] + num_str
+            else: last_full = num_str
+            wanted += [f"{prefix}{last_full}.{ext}" for ext in exts]
+        wanted = list(dict.fromkeys(wanted))
+
+        found = sum(1 for f in wanted if os.path.isfile(os.path.join(source_dir, f)))
+        if not self.confirm(f"{found} file(s) will be {'moved' if action == 'move' else 'copied'} to:\n{target_dir}"): return
+        try:
+            os.makedirs(target_dir, exist_ok=True)
+            batch = self.journal.start(f"Sequence move in {source_dir}")
+        except OSError as e:
+            messagebox.showerror("Error", f"Could not start: {e}")
+            return
+        self.tagging_busy = True
+        threading.Thread(target=self.process_seq_files, args=(source_dir, target_dir, wanted, action, batch), daemon=True).start()
+
+    def process_seq_files(self, source_dir, target_dir, wanted, action, batch):
+        self.log_seq("Starting processing...")
+        success = missing = skipped = 0
+        try:
+            for filename in wanted:
+                src_path = os.path.join(source_dir, filename)
+                dst_path = os.path.join(target_dir, filename)
+                if not os.path.isfile(src_path):
+                    self.log_seq(f"[MISSING] {filename}"); missing += 1
+                    continue
+                try:
+                    if action == "move":
+                        safe_files.move_no_overwrite(src_path, dst_path)
+                        self.journal.add(batch, src_path, dst_path)
+                        self.log_seq(f"[MOVED] {filename}")
+                    else:
+                        safe_files.copy_no_overwrite(src_path, dst_path)
+                        self.log_seq(f"[COPIED] {filename}")
+                    success += 1
+                except OSError as e:
+                    self.log_seq(f"[SKIPPED] {filename}: {e}"); skipped += 1
+        finally:
+            self.tagging_busy = False
+        self.log_seq("-" * 30)
+        self.log_seq(f"Done! Success: {success}, Missing: {missing}, Skipped: {skipped}")
+        messagebox.showinfo("Complete", f"Operation finished.\nSuccess: {success}\nMissing: {missing}\nSkipped: {skipped}")
+
+    def log_seq(self, message):
+        self.seq_log.config(state="normal")
+        self.seq_log.insert("end", message + "\n")
+        self.seq_log.see("end")
+        self.seq_log.config(state="disabled")
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = PhotoOrganizerApp(root)
+    root.mainloop()

@@ -2,33 +2,51 @@
 
 This tool was originally made to reduce post-shoot workload in Inter IIT Photography and SFM. Hope this helps you as well in your shoots.
 
+## **What's New**
+
+### **Metadata editing for Premiere Pro**
+* Tags are written inside MP4 files and show up in Premiere's Metadata panel:
+
+  | Premiere field | Example | Set by |
+  | :---- | :---- | :---- |
+  | Scene | scene01 | Scene number box |
+  | Shot | Close up | Group buttons |
+  | Log Note | scene01\_subScene02 | Sub-scene box (optional) |
+  | Good | ticked | Good checkbox (optional) |
+
+* Shot groups replace Group 1 to 5: **Wide, Medium, Close up, Insert, BTS, Trash**.
+* One **PROCESS** button tags every MP4 and moves all groups into their folders at once, with a reminder about clips that have no group. Renaming is optional.
+* Tags already in a file are shown when you reopen its folder.
+* The footage is checked to be identical before a tagged file replaces the original.
+
+### **Your files are protected**
+* **Nothing is deleted.** Red files in the Visual Sorter now move to a Trash folder.
+* **Nothing is overwritten.** If a name already exists, both files are left as they are and you are told. This also applies to `SmartPhotoMover.ps1`.
+* **Related files** must match the name exactly: IMG\_1 no longer picks up IMG\_10.
+* **Are you sure?** PROCESS, SORT NOW and Process Sequence ask before changing files, with No as the default.
+* **Undo Last Move** puts moved or renamed files back, even after restarting the app. Tags and copies stay.
+
+### **Easier to use**
+* The selected clip in the bottom strip is bigger and has a border.
+* Good clips show a ✓ on their thumbnail.
+* New shortcuts: Ctrl+G (Good), Ctrl+Enter (sub-scene), Ctrl+6 (Trash).
+* The window title is now just "Smart Shoot Organizer".
+
 ## **Installation**
 
-### **Windows Users**
+Run from source with Python:
 
-1. Click here to download: [https://github.com/MusaibBashir/Smart-Shoot-Organizer/releases/download/v2.0.0/Smart.Shoot.Organizer.exe](https://github.com/MusaibBashir/Smart-Shoot-Organizer/releases/download/v2.0.0/Smart.Shoot.Organizer.exe)  
-2. If the above link isn’t working: [Release v2.0.1-Windows(x64) · MusaibBashir/Smart-Shoot-Organizer](https://github.com/MusaibBashir/Smart-Shoot-Organizer/releases/tag/v2.0.0)  
-3. Move the file to a convenient location (e.g., your Desktop or a specific tools folder).  
-4. **Double-click** to run.  
-   * *Note: If Windows Defender or your antivirus warns you about an "Unrecognized App", click **More Info** \> **Run Anyway**. This happens because the app is not digitally signed with a costly certificate.*  
-5. Drag the app to taskbar for easy access.
+    pip install Pillow opencv-python
+    python photo_organizer.py
 
-### **macOS Users**
+To build a Windows `.exe`:
 
-1. Click here to download: [https://github.com/MusaibBashir/Smart-Shoot-Organizer/releases/download/v2.0.1Mac/SmartShootOrganizer-Mac.zip](https://github.com/MusaibBashir/Smart-Shoot-Organizer/releases/download/v2.0.1Mac/SmartShootOrganizer-Mac.zip)  
-2. If the above link isn’t working: [Release v2.0.1 Mac · MusaibBashir/Smart-Shoot-Organizer](https://github.com/MusaibBashir/Smart-Shoot-Organizer/releases/tag/v2.0.1Mac)  
-3. **Double-click** the zip file to extract it. You will see the **SmartShootOrganizer** application icon.  
-4. Drag the app into your **Applications** folder.  
-5. **Important (First Run Only):**  
-   * Because this app is not from the App Store, you cannot just double-click it the first time.  
-   * **Right-click** (or Control-click) the app icon and select **Open**.  
-   * A dialog will appear warning you about an unidentified developer. (*You only need to do this once.)*  
-   * Open Terminal and paste the following command (drag the app into the terminal to get the path):  
-     	**xattr \-cr /Applications/SmartShootOrganizer.app**  
-     *(This completely removes the "Quarantine" restriction, making the app open instantly).*
+    pip install pyinstaller
+    pyinstaller SmartShootOrganizer.spec
 
 ### **Prerequisites**
 
+* **ExifTool (needed for tagging):** `winget install OliverBetz.ExifTool`. It is not included in the `.exe`.
 * **VLC Media Player (Recommended):** For the best video playback experience, please ensure [VLC Media Player](https://www.videolan.org/) is installed on your system. The app will automatically detect it.
 
 ## 
@@ -48,27 +66,25 @@ This tool was originally made to reduce post-shoot workload in Inter IIT Photogr
 3. **Labeling:**  
    * **Green (1):** Keepers.  
    * **Yellow (2):** Maybe / Review Later.  
-   * **Delete/Red (3):** **PERMANENTLY DELETE**.  
+   * **Trash/Red (3):** Moved to a Trash folder. Nothing is deleted.  
 4. **Action:**  
    * Choose whether to **Move** or **Copy** the Green/Yellow files.  
-   * Click **SORT NOW** to process the folder. All Red files will be deleted, and Green/Yellow files will be organized into subfolders.
+   * Click **SORT NOW** to process the folder. After you confirm, Red files move to Trash and Green/Yellow files are organized into subfolders. **Undo Last Move** puts moved files back.
 
-### **Tab 2: Smart Renamer**
+### **Tab 2: Smart Group & Renamer**
 
-*Best for: Grouping media by scene and renaming them chronologically.*
+*Best for: Tagging one scene's clips and sorting them into shot folders.*
 
-1. **Load Media:** Select your source folder.  
-2. **Assign Groups:**  
-   * Browse through your media.  
-   * Assign them to **Group 1** through **Group 5** based on the scene (e.g., Group 1 \= "Ceremony", Group 2 \= "Reception").  
-   * **Shortcuts:** Press Ctrl+1 (Windows) or Cmd+1 (Mac) to quickly assign the current photo to Group 1, etc.  
-3. **Process:**  
-   * Click **PROCESS GROUPS**.  
-   * Select which group you want to rename (e.g., Group 1).  
-   * **Scene Name:** Enter a name (e.g., "Wedding\_Ceremony").  
-   * **Camera Name:** (Optional) Enter a camera identifier (e.g., "Fx30"). If left blank, the app will try to read the Camera Model from the metadata.  
-   * **Action:** Choose to Rename in place, Move, or Copy to a new folder.  
-   * **Result:** Files will be renamed as SceneName\_001\_CameraName.mov, SceneName\_002\_..., sorted by the time they were taken.
+Needs [ExifTool](https://exiftool.org/) (`winget install OliverBetz.ExifTool`).
+
+1. **Load Media:** Select one scene's folder.
+2. **Scene number:** Type it once (saved as scene01).
+3. **Sub-scene (optional):** Set a number and click **Tag Clip** or press Ctrl+Enter.
+4. **Group:** Wide, Medium, Close up, Insert, BTS or Trash (Ctrl+1 to Ctrl+6).
+5. **Good (optional):** Tick it (Ctrl+G) for good takes.
+6. **PROCESS:** Check the summary, Continue, then confirm.
+
+MP4 files get these tags inside the file: **Scene** (scene01), **Shot** (group name) and **Log Note** (scene01\_subScene01), plus **Good** when ticked. Grouped files move into a folder named after the group. Nothing is deleted or overwritten, and XML files are left alone. Tag clips before importing them into Premiere Pro.
 
 ### **Tab 3: Sequence Sorter**
 
@@ -85,17 +101,20 @@ This tool was originally made to reduce post-shoot workload in Inter IIT Photogr
 
 ## **Keyboard Shortcuts**
 
-| Action | Windows | Mac |
-| :---- | :---- | :---- |
-| **Previous Image** | Left Arrow | Left Arrow |
-| **Next Image** | Right Arrow | Right Arrow |
-| **Open File (Ext. Player)** | P | P |
-| **Rename File** | R | R |
-| **Mark Green / Group 1** | Ctrl \+ 1 | Cmd \+ 1 |
-| **Mark Yellow / Group 2** | Ctrl \+ 2 | Cmd \+ 2 |
-| **Mark Red / Group 3** | Ctrl \+ 3 | Cmd \+ 3 |
-| **Group 4** | Ctrl \+ 4 | Cmd \+ 4 |
-| **Group 5** | Ctrl \+ 5 | Cmd \+ 5 |
-| **Zoom** | Scroll Wheel | Scroll Wheel |
+| Action | Key |
+| :---- | :---- |
+| **Previous Image** | Left Arrow |
+| **Next Image** | Right Arrow |
+| **Open File (Ext. Player)** | P |
+| **Mark Green / Wide** | Ctrl \+ 1 |
+| **Mark Yellow / Medium** | Ctrl \+ 2 |
+| **Mark Red / Close up** | Ctrl \+ 3 |
+| **Insert / BTS / Trash** | Ctrl \+ 4 / 5 / 6 |
+| **Tag Sub-scene** | Ctrl \+ Enter |
+| **Good** | Ctrl \+ G |
+| **Zoom** | Scroll Wheel |
 
-www.tfps.site
+## **Credits**
+
+* Originally developed by Musaib Bin Bashir (TFPS), [www.tfps.site](http://www.tfps.site)
+* Metadata Editing by Chand Aalam
