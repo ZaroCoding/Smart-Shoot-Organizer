@@ -30,7 +30,6 @@ This tool was originally made to reduce post-shoot workload in Inter IIT Photogr
 * The selected clip in the bottom strip is bigger and has a border.
 * Good clips show a ✓ on their thumbnail.
 * New shortcuts: Ctrl+G (Good), Ctrl+Enter (sub-scene), Ctrl+6 (Trash).
-* The window title is now just "Smart Shoot Organizer".
 
 ## **Installation**
 
@@ -116,5 +115,6 @@ MP4 files get these tags inside the file: **Scene** (scene01), **Shot** (group n
 
 ## **Credits**
 
-* Originally developed by Musaib Bin Bashir (TFPS), [www.tfps.site](http://www.tfps.site)
+* Developed by Musaib Bin Bashir
+* By TFPS for TFPS, [www.tfps.site](http://www.tfps.site)
 * Metadata Editing by Chand Aalam

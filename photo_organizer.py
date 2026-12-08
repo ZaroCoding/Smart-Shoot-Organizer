@@ -70,7 +70,7 @@ class RibbonItem(tk.Frame):
 class PhotoOrganizerApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Smart Shoot Organizer")
+        self.root.title("Smart Shoot Organizer | Musaib Bin Bashir")
         self.root.geometry("1250x900")
 
         if not HAS_PIL:
@@ -478,7 +478,9 @@ GENERAL NOTES
 
 Credits:
 -----------------------------------------
-- Originally developed by Musaib Bin Bashir (TFPS)
+- Developed by Musaib Bin Bashir
+- By TFPS for TFPS
+- www.tfps.site
 - Metadata Editing by Chand Aalam
 """
         text_area.insert("1.0", content)
