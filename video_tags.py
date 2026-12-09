@@ -5,9 +5,13 @@ Tags are embedded as XMP (via ExifTool) in the fields Premiere Pro uses:
     Shot     -> xmpDM:shotName    e.g. Close up
     Log Note -> xmpDM:logComment  e.g. scene01_subScene01
     Good     -> xmpDM:good        ticked or not
+    Description -> dc:description
+    Comment  -> xmpDM:comment
+    Take     -> xmpDM:takeNumber  a whole number
 """
 
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -15,11 +19,22 @@ import sys
 
 from safe_files import move_no_overwrite
 
-SHOT_GROUPS = ["Wide", "Medium", "Close up", "Insert", "BTS", "Trash"]
 TAGGABLE_EXTS = {".mp4"}
+VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".wmv", ".flv", ".webm", ".m4v"}
+_SCENE_PREFIX = re.compile(r"^scene\d+_", re.IGNORECASE)
 TEMP_MARKER = ".__tagging__"
 
-_TAG_NAMES = {"scene": "Scene", "shot": "ShotName", "subscene": "LogComment", "good": "Good"}
+# key -> (ExifTool tag to write, name it has in ExifTool's JSON output)
+_TAGS = {
+    "scene": ("XMP-xmpDM:Scene", "Scene"),
+    "shot": ("XMP-xmpDM:ShotName", "ShotName"),
+    "subscene": ("XMP-xmpDM:LogComment", "LogComment"),
+    "good": ("XMP-xmpDM:Good", "Good"),
+    "description": ("XMP-dc:Description", "Description"),
+    "comment": ("XMP-xmpDM:DMComment", "DMComment"),
+    "take": ("XMP-xmpDM:TakeNumber", "TakeNumber"),
+}
+NOTE_FIELDS = ("description", "comment", "take")
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -29,6 +44,15 @@ def scene_label(scene_no):
 
 def subscene_label(scene_no, sub_no):
     return f"{scene_label(scene_no)}_subScene{sub_no:02d}"
+
+
+def renamed(name, scene_no):
+    """scene01_ + the original name, extension untouched. An old scene prefix is replaced, never doubled."""
+    return f"{scene_label(scene_no)}_{_SCENE_PREFIX.sub('', name, count=1)}"
+
+
+def is_video(filename):
+    return os.path.splitext(filename)[1].lower() in VIDEO_EXTS
 
 
 def is_taggable(filename):
@@ -63,11 +87,12 @@ def _run(exiftool, args):
 
 
 def read_tags(exiftool, paths):
-    """Return {path: {"scene", "shot", "subscene", "good", "camera"}} for the given files."""
+    """Return {path: {"scene", "shot", ..., "take"}} for the given files."""
     if not paths:
         return {}
-    wanted = [f"-XMP-xmpDM:{name}" for name in _TAG_NAMES.values()]
-    result = _run(exiftool, ["-j"] + wanted + ["-DeviceModelName", "-Model"] + list(paths))
+    wanted = [f"-{tag}" for tag, _ in _TAGS.values()]
+    # JSONQ quotes every value, so text like "1.50" or "true" reads back exactly as written.
+    result = _run(exiftool, ["-j", "-api", "StructFormat=JSONQ"] + wanted + list(paths))
     try:
         records = json.loads(result.stdout)
     except ValueError:
@@ -76,8 +101,7 @@ def read_tags(exiftool, paths):
     tags = {}
     for path in paths:
         record = by_source.get(os.path.normcase(os.path.normpath(path)), {})
-        entry = {key: str(record.get(name, "")) for key, name in _TAG_NAMES.items()}
-        entry["camera"] = str(record.get("DeviceModelName") or record.get("Model") or "")
+        entry = {key: str(record.get(name, "")) for key, (_, name) in _TAGS.items()}
         tags[path] = entry
     return tags
 
@@ -91,7 +115,7 @@ def _media_hash(exiftool, path):
 def write_tags(exiftool, path, tags):
     """Embed tags in the file at `path`.
 
-    `tags` maps "scene" / "shot" / "subscene" / "good" to a value; "" removes that tag and
+    `tags` maps a key of _TAGS ("scene", "shot", "take", ...) to a value; "" removes that tag and
     a missing key leaves it alone. The tagged file is built next to the original
     and only replaces it once the tags and footage have been checked.
     """
@@ -108,7 +132,7 @@ def write_tags(exiftool, path, tags):
         args = ["-P"]
         if sys.platform == "win32":
             args.append("-FileCreateDate<FileCreateDate")
-        args += [f"-XMP-xmpDM:{_TAG_NAMES[key]}={value}" for key, value in tags.items()]
+        args += [f"-{_TAGS[key][0]}={value}" for key, value in tags.items()]
         result = _run(exiftool, args + ["-o", temp, path])
         if result.returncode != 0 or not os.path.isfile(temp):
             raise OSError(result.stderr.strip() or "ExifTool could not write the file")
@@ -129,33 +153,25 @@ def write_tags(exiftool, path, tags):
             os.remove(temp)
 
 
-def build_plan(source_dir, files, groups, scene_no, subscenes, rename=False, cameras=None, good=None):
+def build_plan(source_dir, files, groups, scene_no, subscenes, rename=False, good=None,
+               group_names=(), notes=None):
     """Work out what will happen to each file, without touching anything.
 
-    `files` must already be in the order they should be numbered when renaming.
+    With `rename`, grouped videos get the scene prefix (see `renamed`); photos keep their names.
     `groups` maps file name to a shot group; `subscenes` maps file name to a
     sub-scene number, or 0 to remove a saved sub-scene; `good` maps file name to
-    True (tick Good) or False (untick it).
+    True (tick Good) or False (untick it); `notes` maps file name to
+    {"description" / "comment" / "take": value}, "" removing a saved value.
+    `group_names` lists the groups that exist; any other group is ignored.
     Returns a list of dicts with keys: name, group, tags, target, problem.
     """
-    cameras = cameras or {}
     good = good or {}
-    taken = set()
-    if rename:
-        # Numbers already used by earlier runs, in this folder or any shot folder.
-        for folder in [source_dir] + [os.path.join(source_dir, g) for g in SHOT_GROUPS]:
-            if os.path.isdir(folder):
-                prefix = f"{scene_label(scene_no)}_"
-                for name in os.listdir(folder):
-                    number = os.path.splitext(name)[0][len(prefix):].split("_")[0]
-                    if name.startswith(prefix) and number.isdigit():
-                        taken.add(int(number))
-
+    notes = notes or {}
     plan = []
-    number = 0
+    planned = set()
     for name in files:
         group = groups.get(name)
-        if group not in SHOT_GROUPS:
+        if group not in group_names:
             group = None
 
         tags = {}
@@ -168,21 +184,21 @@ def build_plan(source_dir, files, groups, scene_no, subscenes, rename=False, cam
                 tags["subscene"] = subscene_label(scene_no, sub) if sub else ""
             if name in good:
                 tags["good"] = "True" if good[name] else ""
+            for key, value in notes.get(name, {}).items():
+                if key in NOTE_FIELDS:
+                    tags[key] = value
 
         target = None
         problem = None
         if group:
-            new_name = name
-            if rename:
-                number += 1
-                while number in taken:
-                    number += 1
-                camera = "".join(c for c in cameras.get(name, "") if c.isalnum() or c in " _-").strip()
-                suffix = f"_{camera}" if camera else ""
-                new_name = f"{scene_label(scene_no)}_{number:03d}{suffix}{os.path.splitext(name)[1]}"
+            new_name = renamed(name, scene_no) if rename and is_video(name) else name
             target = os.path.join(source_dir, group, new_name)
+            key = os.path.normcase(target)
             if os.path.exists(target):
                 problem = f"{group}\\{new_name} already exists"
+            elif key in planned:
+                problem = f"another clip in this run is also becoming {group}\\{new_name}"
+            planned.add(key)
 
         if tags or target:
             plan.append({"name": name, "group": group, "tags": tags, "target": target, "problem": problem})

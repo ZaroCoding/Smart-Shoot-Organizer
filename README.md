@@ -13,9 +13,13 @@ This tool was originally made to reduce post-shoot workload in Inter IIT Photogr
   | Shot | Close up | Group buttons |
   | Log Note | scene01\_subScene02 | Sub-scene box (optional) |
   | Good | ticked | Good checkbox (optional) |
+  | Description | Hero walks to the door | Description box (optional) |
+  | Comment | Actor missed a line | Comment box (optional) |
+  | Take | 3 | Take box (optional, whole number) |
 
 * Shot groups replace Group 1 to 5: **Wide, Medium, Close up, Insert, BTS, Trash**.
-* One **PROCESS** button tags every MP4 and moves all groups into their folders at once, with a reminder about clips that have no group. Renaming is optional.
+* **Your own groups:** click **Edit Groups...** to add, rename, recolour or delete your own shot groups (for example Drone). They are kept for every shoot. The six built-in groups can't be changed.
+* One **PROCESS** button tags every MP4 and moves all groups into their folders at once, with a reminder about clips that have no group. Renaming is optional: it puts the scene in front of each grouped video's own name (`C0001.MP4` becomes `scene01_C0001.MP4`, extension unchanged). Photos keep their names.
 * Tags already in a file are shown when you reopen its folder.
 * The footage is checked to be identical before a tagged file replaces the original.
 
@@ -81,9 +85,11 @@ Needs [ExifTool](https://exiftool.org/) (`winget install OliverBetz.ExifTool`).
 3. **Sub-scene (optional):** Set a number and click **Tag Clip** or press Ctrl+Enter.
 4. **Group:** Wide, Medium, Close up, Insert, BTS or Trash (Ctrl+1 to Ctrl+6).
 5. **Good (optional):** Tick it (Ctrl+G) for good takes.
-6. **PROCESS:** Check the summary, Continue, then confirm.
+6. **Clip Notes (optional):** Type a Description, Comment or Take. Notes already in a clip are shown; empty a box to remove that note. Press Enter or Esc to leave a box.
+7. **Your own groups (optional):** **Edit Groups...** adds groups after the built-in six. The first four get Ctrl+7, 8, 9 and 0. Renaming or deleting a group never touches folders on disk.
+8. **PROCESS:** Check the summary, Continue, then confirm.
 
-MP4 files get these tags inside the file: **Scene** (scene01), **Shot** (group name) and **Log Note** (scene01\_subScene01), plus **Good** when ticked. Grouped files move into a folder named after the group. Nothing is deleted or overwritten, and XML files are left alone. Tag clips before importing them into Premiere Pro.
+MP4 files get these tags inside the file: **Scene** (scene01), **Shot** (group name) and **Log Note** (scene01\_subScene01), plus **Good**, **Description**, **Comment** and **Take** when set. Grouped files move into a folder named after the group. Nothing is deleted or overwritten, and XML files are left alone. Tag clips before importing them into Premiere Pro.
 
 ### **Tab 3: Sequence Sorter**
 
@@ -109,6 +115,7 @@ MP4 files get these tags inside the file: **Scene** (scene01), **Shot** (group n
 | **Mark Yellow / Medium** | Ctrl \+ 2 |
 | **Mark Red / Close up** | Ctrl \+ 3 |
 | **Insert / BTS / Trash** | Ctrl \+ 4 / 5 / 6 |
+| **Your own groups 1-4** | Ctrl \+ 7 / 8 / 9 / 0 |
 | **Tag Sub-scene** | Ctrl \+ Enter |
 | **Good** | Ctrl \+ G |
 | **Zoom** | Scroll Wheel |
