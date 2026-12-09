@@ -19,7 +19,7 @@ This tool was originally made to reduce post-shoot workload in Inter IIT Photogr
 
 * Shot groups replace Group 1 to 5: **Wide, Medium, Close up, Insert, BTS, Trash**.
 * **Your own groups:** click **Edit Groups...** to add, rename, recolour or delete your own shot groups (for example Drone). They are kept for every shoot. The six built-in groups can't be changed.
-* One **PROCESS** button tags every MP4 and moves all groups into their folders at once, with a reminder about clips that have no group. Renaming is optional.
+* One **PROCESS** button tags every MP4 and moves all groups into their folders at once, with a reminder about clips that have no group. Renaming is optional: it puts the scene in front of each grouped video's own name (`C0001.MP4` becomes `scene01_C0001.MP4`, extension unchanged). Photos keep their names.
 * Tags already in a file are shown when you reopen its folder.
 * The footage is checked to be identical before a tagged file replaces the original.
 

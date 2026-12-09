@@ -11,6 +11,7 @@ Tags are embedded as XMP (via ExifTool) in the fields Premiere Pro uses:
 """
 
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -19,6 +20,8 @@ import sys
 from safe_files import move_no_overwrite
 
 TAGGABLE_EXTS = {".mp4"}
+VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".wmv", ".flv", ".webm", ".m4v"}
+_SCENE_PREFIX = re.compile(r"^scene\d+_", re.IGNORECASE)
 TEMP_MARKER = ".__tagging__"
 
 # key -> (ExifTool tag to write, name it has in ExifTool's JSON output)
@@ -41,6 +44,15 @@ def scene_label(scene_no):
 
 def subscene_label(scene_no, sub_no):
     return f"{scene_label(scene_no)}_subScene{sub_no:02d}"
+
+
+def renamed(name, scene_no):
+    """scene01_ + the original name, extension untouched. An old scene prefix is replaced, never doubled."""
+    return f"{scene_label(scene_no)}_{_SCENE_PREFIX.sub('', name, count=1)}"
+
+
+def is_video(filename):
+    return os.path.splitext(filename)[1].lower() in VIDEO_EXTS
 
 
 def is_taggable(filename):
@@ -75,12 +87,12 @@ def _run(exiftool, args):
 
 
 def read_tags(exiftool, paths):
-    """Return {path: {"scene", "shot", ..., "take", "camera"}} for the given files."""
+    """Return {path: {"scene", "shot", ..., "take"}} for the given files."""
     if not paths:
         return {}
     wanted = [f"-{tag}" for tag, _ in _TAGS.values()]
     # JSONQ quotes every value, so text like "1.50" or "true" reads back exactly as written.
-    result = _run(exiftool, ["-j", "-api", "StructFormat=JSONQ"] + wanted + ["-DeviceModelName", "-Model"] + list(paths))
+    result = _run(exiftool, ["-j", "-api", "StructFormat=JSONQ"] + wanted + list(paths))
     try:
         records = json.loads(result.stdout)
     except ValueError:
@@ -90,7 +102,6 @@ def read_tags(exiftool, paths):
     for path in paths:
         record = by_source.get(os.path.normcase(os.path.normpath(path)), {})
         entry = {key: str(record.get(name, "")) for key, (_, name) in _TAGS.items()}
-        entry["camera"] = str(record.get("DeviceModelName") or record.get("Model") or "")
         tags[path] = entry
     return tags
 
@@ -142,11 +153,11 @@ def write_tags(exiftool, path, tags):
             os.remove(temp)
 
 
-def build_plan(source_dir, files, groups, scene_no, subscenes, rename=False, cameras=None, good=None,
+def build_plan(source_dir, files, groups, scene_no, subscenes, rename=False, good=None,
                group_names=(), notes=None):
     """Work out what will happen to each file, without touching anything.
 
-    `files` must already be in the order they should be numbered when renaming.
+    With `rename`, grouped videos get the scene prefix (see `renamed`); photos keep their names.
     `groups` maps file name to a shot group; `subscenes` maps file name to a
     sub-scene number, or 0 to remove a saved sub-scene; `good` maps file name to
     True (tick Good) or False (untick it); `notes` maps file name to
@@ -154,24 +165,10 @@ def build_plan(source_dir, files, groups, scene_no, subscenes, rename=False, cam
     `group_names` lists the groups that exist; any other group is ignored.
     Returns a list of dicts with keys: name, group, tags, target, problem.
     """
-    cameras = cameras or {}
     good = good or {}
     notes = notes or {}
-    taken = set()
-    if rename:
-        # Numbers already used by earlier runs, in this folder or any folder inside it
-        # (that includes folders of groups that have since been deleted).
-        folders = [source_dir] + [e.path for e in os.scandir(source_dir) if e.is_dir()]
-        for folder in folders:
-            if os.path.isdir(folder):
-                prefix = f"{scene_label(scene_no)}_"
-                for name in os.listdir(folder):
-                    number = os.path.splitext(name)[0][len(prefix):].split("_")[0]
-                    if name.startswith(prefix) and number.isdigit():
-                        taken.add(int(number))
-
     plan = []
-    number = 0
+    planned = set()
     for name in files:
         group = groups.get(name)
         if group not in group_names:
@@ -194,17 +191,14 @@ def build_plan(source_dir, files, groups, scene_no, subscenes, rename=False, cam
         target = None
         problem = None
         if group:
-            new_name = name
-            if rename:
-                number += 1
-                while number in taken:
-                    number += 1
-                camera = "".join(c for c in cameras.get(name, "") if c.isalnum() or c in " _-").strip()
-                suffix = f"_{camera}" if camera else ""
-                new_name = f"{scene_label(scene_no)}_{number:03d}{suffix}{os.path.splitext(name)[1]}"
+            new_name = renamed(name, scene_no) if rename and is_video(name) else name
             target = os.path.join(source_dir, group, new_name)
+            key = os.path.normcase(target)
             if os.path.exists(target):
                 problem = f"{group}\\{new_name} already exists"
+            elif key in planned:
+                problem = f"another clip in this run is also becoming {group}\\{new_name}"
+            planned.add(key)
 
         if tags or target:
             plan.append({"name": name, "group": group, "tags": tags, "target": target, "problem": problem})

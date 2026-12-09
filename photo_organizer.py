@@ -259,7 +259,7 @@ class PhotoOrganizerApp:
         self.bind_events(self.image_canvas)
 
         self.ext_imgs = {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp", ".tiff"}
-        self.ext_vids = {".mp4", ".mov", ".avi", ".mkv", ".wmv", ".flv", ".webm", ".m4v"}
+        self.ext_vids = set(video_tags.VIDEO_EXTS)
 
     # ==========================================
     #           TAB 2: SMART RENAMER
@@ -481,7 +481,8 @@ What happens:
 - Files without a group stay where they are (MP4s still get the Scene tag).
 - Trash is an ordinary folder. Nothing is deleted.
 - XML files are left alone. Existing files are never overwritten.
-- Tick 'Rename' to name files scene01_001_Camera.
+- Tick 'Rename' to add the scene in front of each grouped video's name:
+  C0001.MP4 becomes scene01_C0001.MP4 (extension unchanged; photos keep their names).
 
 Tag clips BEFORE importing them into Premiere. ExifTool must be installed.
 
@@ -909,12 +910,8 @@ Credits:
         f_options = ttk.Frame(dlg)
         f_options.pack(side="bottom", fill="x", padx=10, pady=10)
         var_rename = tk.BooleanVar(value=False)
-        ttk.Checkbutton(f_options, text=f"Rename grouped files ({video_tags.scene_label(scene)}_001_Camera)", variable=var_rename).pack(anchor="w")
-        f_cam = ttk.Frame(f_options)
-        f_cam.pack(anchor="w", pady=5)
-        ttk.Label(f_cam, text="Camera name for renaming (blank = from file):").pack(side="left")
-        e_cam = ttk.Entry(f_cam, width=15)
-        e_cam.pack(side="left", padx=5)
+        ttk.Checkbutton(f_options, text=f"Rename grouped video clips ({video_tags.renamed('C0001.mp4', scene)})", variable=var_rename).pack(anchor="w")
+        ttk.Label(f_options, text="Photos keep their names.", foreground="gray").pack(anchor="w", padx=(20, 0))
 
         text = tk.Text(dlg, wrap="word", font=("Arial", 10), padx=10, pady=10)
         text.pack(fill="both", expand=True, padx=10, pady=(10, 0))
@@ -922,9 +919,7 @@ Credits:
         text.config(state="disabled")
 
         def proceed():
-            rename = var_rename.get()
-            manual_cam = e_cam.get().strip()
-            if self.process_groups(scene, rename, manual_cam, dlg):
+            if self.process_groups(scene, var_rename.get(), dlg):
                 return
             dlg.grab_set()
 
@@ -934,19 +929,10 @@ Credits:
         ttk.Button(f_buttons, text="Go back", command=dlg.destroy).pack(side="right", padx=5)
         dlg.grab_set()
 
-    def process_groups(self, scene, rename, manual_cam, summary):
+    def process_groups(self, scene, rename, summary):
         folder = self.renamer_source_dir
         files = list(self.renamer_files)
-        cameras = {}
-        if rename:
-            # Number files in the order they were shot.
-            files.sort(key=lambda f: self.get_date_taken(os.path.join(folder, f)))
-            videos = [os.path.join(folder, f) for f in files if video_tags.is_taggable(f)]
-            video_info = video_tags.read_tags(self.exiftool_path, videos) if videos else {}
-            for f in files:
-                path = os.path.join(folder, f)
-                cameras[f] = manual_cam or video_info.get(path, {}).get("camera") or self.get_camera_model(path) or ""
-        plan = video_tags.build_plan(folder, files, self.file_groups, scene, self.file_subscenes, rename, cameras,
+        plan = video_tags.build_plan(folder, files, self.file_groups, scene, self.file_subscenes, rename,
                                      self.file_good, self.groups.names(), self.file_notes)
         tagged = sum(1 for item in plan if item["tags"] and not item["problem"])
         moved = sum(1 for item in plan if item["target"] and not item["problem"])
@@ -1040,34 +1026,6 @@ Credits:
             messagebox.showwarning("Please wait", "Videos are still being processed.")
             return
         self.root.destroy()
-
-    # Helpers for Renamer 
-    def get_date_taken(self, filepath):
-        """ Returns datetime object. Tries EXIF, falls back to file mod time. """
-        if HAS_PIL:
-            try:
-                img = Image.open(filepath)
-                exif = img.getexif()
-                if exif:
-                    # Tags: 36867 (DateTimeOriginal), 306 (DateTime)
-                    date_str = exif.get(36867) or exif.get(306)
-                    if date_str:
-                        return datetime.strptime(date_str, "%Y:%m:%d %H:%M:%S")
-            except: pass
-        return datetime.fromtimestamp(os.path.getmtime(filepath))
-
-    def get_camera_model(self, filepath):
-        """ Tries to extract camera model from EXIF """
-        if HAS_PIL:
-            try:
-                img = Image.open(filepath)
-                exif = img.getexif()
-                if exif:
-                    # Tag 272 is Model
-                    model = exif.get(272)
-                    if model: return str(model).strip()
-            except: pass
-        return None
 
     def generate_thumbnails_renamer_thread(self, generation):
         size = (112, 84)
