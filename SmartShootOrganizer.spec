@@ -11,7 +11,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=['matplotlib', 'scipy', 'pandas', 'IPython', 'pytest', 'PyQt5', 'PyQt6', 'PySide6', 'numpy.testing', 'tkinter.test', 'test'],
     noarchive=False,
     optimize=0,
 )

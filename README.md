@@ -4,6 +4,9 @@ This tool was originally made to reduce post-shoot workload in Inter IIT Photogr
 
 ## **What's New**
 
+### **v3.1.1**
+* Smaller download (about 79 MB instead of 228 MB) and a full test suite for the Group & Renamer tab (`python -m unittest discover -s tests`).
+
 ### **v3.1.0**
 * **Sessions:** progress is saved automatically per folder, so closing the app by mistake loses nothing. Pick the session at start-up or with **Sessions...**.
 * **Export as Excel:** one row per clip with scene, sub-scene, original and renamed name, shot type, Good, take, description and comment.
