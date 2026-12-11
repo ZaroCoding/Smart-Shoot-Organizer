@@ -7,10 +7,12 @@ import sys
 import subprocess
 import time
 import io
+import re
 from datetime import datetime
 import queue
 
 import safe_files
+import sessions
 import shot_groups
 import video_tags
 
@@ -28,6 +30,16 @@ try:
 except ImportError:
     HAS_CV2 = False
 
+def read_version():
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    try:
+        with open(os.path.join(base, "VERSION"), encoding="utf-8") as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
+
+
+APP_VERSION = read_version()
 RIBBON_BG = "#e0e0e0"
 GROUP_KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]  # Ctrl + key picks the group in that position
 GROUPS_PER_ROW = 7  # first row = Unassigned + the six built-in groups, so it is no wider than before
@@ -74,7 +86,7 @@ class RibbonItem(tk.Frame):
 class PhotoOrganizerApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Smart Shoot Organizer | Musaib Bin Bashir")
+        self.root.title("Smart Shoot Organizer" + (f" v{APP_VERSION}" if APP_VERSION else "") + " | Musaib Bin Bashir")
         self.root.geometry("1250x900")
 
         if not HAS_PIL:
@@ -109,6 +121,10 @@ class PhotoOrganizerApp:
         self.renamer_generation = 0
         self.tagging_busy = False
         self.exiftool_path = video_tags.find_exiftool()
+        self.var_rename_mode = tk.StringVar(value="none")  # none / all / grouped
+        self.session_ready = False   # off while a folder is loading, so a half-loaded state is never saved
+        self.save_job = None
+        self._drag_moved = 0
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         
         # Shared/Canvas State
@@ -149,6 +165,8 @@ class PhotoOrganizerApp:
         self.tab_help = ttk.Frame(self.notebook)
         self.notebook.add(self.tab_help, text="Help")
         self.init_help_tab()
+
+        self.root.after(400, self.startup_sessions)
 
         if not HAS_CV2:
             ttk.Label(root, text="Warning: OpenCV (cv2) not found. Video thumbnails will be placeholders.", foreground="red").pack(pady=2)
@@ -270,6 +288,7 @@ class PhotoOrganizerApp:
         top_frame.pack(fill="x", padx=10, pady=5)
         
         ttk.Button(top_frame, text="Select Source Folder", command=self.load_images_renamer).pack(side="left", padx=5, pady=5)
+        ttk.Button(top_frame, text="Sessions...", command=self.show_sessions_dialog).pack(side="left", padx=5, pady=5)
         self.lbl_renamer_source = ttk.Label(top_frame, text="No source selected", foreground="gray")
         self.lbl_renamer_source.pack(side="left", padx=10)
 
@@ -305,30 +324,43 @@ class PhotoOrganizerApp:
         ttk.Label(f_tags, text="Sub-scene:").pack(side="left", padx=(20, 2))
         self.var_sub_no = tk.StringVar(value="1")
         ttk.Spinbox(f_tags, from_=1, to=999, textvariable=self.var_sub_no, width=5).pack(side="left")
+        self.note_vars = {}
+        self.note_entries = {}
+        ttk.Label(f_tags, text=NOTE_LABELS["take"] + ":").pack(side="left", padx=(20, 2))
+        self.note_vars["take"] = tk.StringVar()
+        self.note_entries["take"] = tk.Entry(f_tags, textvariable=self.note_vars["take"], width=5)
+        self.note_entries["take"].pack(side="left")
+        self.note_vars["take"].trace_add("write", lambda *a: self.save_note("take"))
+        self.var_good = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f_tags, text="Good (Ctrl+G)", variable=self.var_good).pack(side="left", padx=(20, 0))
         ttk.Button(f_tags, text="Tag Clip (Ctrl+Enter)", command=self.tag_subscene).pack(side="left", padx=5)
         ttk.Button(f_tags, text="Clear", command=self.clear_subscene, width=6).pack(side="left")
-        self.var_good = tk.BooleanVar(value=False)
-        ttk.Checkbutton(f_tags, text="Good (Ctrl+G)", variable=self.var_good, command=self.save_good).pack(side="left", padx=(20, 0))
         self.lbl_clip_tags = ttk.Label(f_tags, text="", foreground="gray")
         self.lbl_clip_tags.pack(side="left", padx=15)
-        self.var_scene_no.trace_add("write", lambda *a: self.update_tag_label())
+        self.var_scene_no.trace_add("write", lambda *a: (self.update_tag_label(), self.schedule_save()))
 
         # 4b. Clip notes, written into the MP4 for Premiere Pro
         f_notes = ttk.LabelFrame(self.tab_renamer, text="Clip Notes (MP4)")
         f_notes.pack(fill="x", padx=10, pady=(5, 0))
-        self.note_vars = {}
-        self.note_entries = {}
-        for key, width in (("description", 45), ("comment", 35), ("take", 5)):
-            ttk.Label(f_notes, text=NOTE_LABELS[key] + ":").pack(side="left", padx=(10, 2), pady=5)
-            var = tk.StringVar()
-            entry = tk.Entry(f_notes, textvariable=var, width=width)
-            entry.pack(side="left", fill="x", expand=key == "description")
-            # Enter or Esc hands the keyboard back to the preview, so arrows and shortcuts work again.
-            entry.bind("<Return>", lambda e: self.renamer_canvas.focus_set())
+        ttk.Label(f_notes, text=NOTE_LABELS["description"] + ":").pack(side="left", padx=(10, 2), pady=5)
+        self.note_vars["description"] = tk.StringVar()
+        self.note_entries["description"] = tk.Entry(f_notes, textvariable=self.note_vars["description"], width=28)
+        self.note_entries["description"].pack(side="left")
+        self.note_vars["description"].trace_add("write", lambda *a: self.save_note("description"))
+        ttk.Label(f_notes, text=NOTE_LABELS["comment"] + ":").pack(side="left", padx=(15, 2), pady=5)
+        # The comment box is taller; whatever is typed is saved as one line.
+        self.note_entries["comment"] = tk.Text(f_notes, width=60, height=3, wrap="word", undo=True)
+        self.note_entries["comment"].pack(side="left", fill="x", expand=True, padx=(0, 10), pady=5)
+        self.note_entries["comment"].bind("<<Modified>>", self.on_comment_modified)
+        for entry in self.note_entries.values():
+            # Enter (not in the comment box) or Esc hands the keyboard back to the preview, so arrows and shortcuts work again.
+            if not isinstance(entry, tk.Text):
+                entry.bind("<Return>", lambda e: self.renamer_canvas.focus_set())
             entry.bind("<Escape>", lambda e: self.renamer_canvas.focus_set())
-            var.trace_add("write", lambda *a, k=key: self.save_note(k))
-            self.note_vars[key] = var
-            self.note_entries[key] = entry
+            # Tk's own Ctrl+D / Ctrl+T editing keys are replaced by the jump shortcuts.
+            for key, name in (("d", "description"), ("m", "comment"), ("t", "take")):
+                for k in (key, key.upper()):
+                    entry.bind(f"<Control-{k}>", lambda e, n=name: (self.focus_note(n), "break")[1])
         self.entry_bg = self.note_entries["take"].cget("bg")
 
         # 5. Bottom Controls
@@ -346,6 +378,7 @@ class PhotoOrganizerApp:
 
         # Process Button
         ttk.Button(btm_frame, text="PROCESS...", command=self.open_group_process_dialog).pack(side="right", padx=(20, 0))
+        ttk.Button(btm_frame, text="Export as Excel", command=self.export_excel).pack(side="right", padx=(10, 0))
 
         # Groups
         self.f_groups = ttk.LabelFrame(btm_frame, text="Assign to Group")
@@ -362,6 +395,7 @@ class PhotoOrganizerApp:
         canvas.bind("<Button-4>", lambda e: self.on_zoom(e, is_renamer))       
         canvas.bind("<Button-5>", lambda e: self.on_zoom(e, is_renamer))       
         canvas.bind("<ButtonPress-1>", self.on_drag_start)
+        canvas.bind("<ButtonRelease-1>", lambda e: self.on_canvas_click(is_renamer))
         canvas.bind("<B1-Motion>", lambda e: self.on_drag_move(e, is_renamer))
         
         # Shortcuts (Global)
@@ -371,6 +405,12 @@ class PhotoOrganizerApp:
         self.root.bind("<Right>", lambda e: self.handle_shortcut('right'))
         
         self.root.bind("<Control-Return>", lambda e: self.handle_shortcut('subscene'))
+        self.root.bind("<Control-d>", lambda e: self.handle_shortcut('note_description'))
+        self.root.bind("<Control-D>", lambda e: self.handle_shortcut('note_description'))
+        self.root.bind("<Control-m>", lambda e: self.handle_shortcut('note_comment'))
+        self.root.bind("<Control-M>", lambda e: self.handle_shortcut('note_comment'))
+        self.root.bind("<Control-t>", lambda e: self.handle_shortcut('note_take'))
+        self.root.bind("<Control-T>", lambda e: self.handle_shortcut('note_take'))
         self.root.bind("<Control-g>", lambda e: self.handle_shortcut('good'))
         self.root.bind("<Control-G>", lambda e: self.handle_shortcut('good'))
 
@@ -402,8 +442,9 @@ class PhotoOrganizerApp:
             elif key == 'right': self.next_image_renamer()
             elif key == 'subscene': self.tag_subscene()
             elif key == 'good':
-                self.var_good.set(not self.var_good.get())
-                self.save_good()
+                self.var_good.set(not self.var_good.get())  # only flips the tick; Tag Clip saves it
+            elif key.startswith('note_'):
+                self.focus_note(key[5:])
             elif key in GROUP_KEYS:
                 names = self.groups.names()
                 index = GROUP_KEYS.index(key)
@@ -457,11 +498,19 @@ Purpose: Tag one scene's clips and sort them into shot folders.
 Instructions:
 1. Select Source Folder (one folder = one scene).
 2. Type the Scene number.
-3. (Optional) Set a Sub-scene number and click 'Tag Clip'. Tick 'Good' for good takes.
-4. (Optional) Fill in Description, Comment and Take under 'Clip Notes'.
+3. (Optional) Set a Sub-scene number, tick 'Good' for good takes, then click 'Tag Clip'.
+   Tag Clip keeps the sub-scene and the Good tick for that clip.
+4. (Optional) Fill in Take (next to Sub-scene), Description and Comment. They save as you type.
+   The Comment box is bigger; it is saved as one line.
 5. Put each clip in a group: Wide, Medium, Close up, Insert, BTS, Trash,
    or one of your own groups.
-6. Click 'PROCESS', check the summary, then Continue.
+6. Click 'PROCESS', check the summary, choose how to rename (if at all), then Continue.
+   'Export as Excel' saves a log of every clip (names, sub-scene, shot type, notes).
+
+Sessions:
+- Your work is saved automatically for each folder. If you close the app by mistake,
+  pick the session from the list that opens at start-up (or click 'Sessions...').
+- After PROCESS the session is marked 'Processed'.
 
 Your own groups:
 - Click 'Edit Groups...' to add, rename, recolour or delete your own groups.
@@ -481,8 +530,9 @@ What happens:
 - Files without a group stay where they are (MP4s still get the Scene tag).
 - Trash is an ordinary folder. Nothing is deleted.
 - XML files are left alone. Existing files are never overwritten.
-- Tick 'Rename' to add the scene in front of each grouped video's name:
-  C0001.MP4 becomes scene01_C0001.MP4 (extension unchanged; photos keep their names).
+- Renaming adds the scene in front of a video's name: C0001.MP4 becomes scene01_C0001.MP4
+  (extension unchanged; photos keep their names). Choose in the PROCESS window:
+    Don't rename / Rename all clips (even without a group) / Rename only clips that have a group.
 
 Tag clips BEFORE importing them into Premiere. ExifTool must be installed.
 
@@ -490,8 +540,10 @@ Shortcuts:
 - Ctrl + 1 to 6: Wide, Medium, Close up, Insert, BTS, Trash
 - Ctrl + 7, 8, 9, 0: your first four own groups
 - Enter or Esc: leave a Clip Notes box
-- Ctrl + Enter: Tag clip with the sub-scene
-- Ctrl + G: Tick or untick Good
+- Ctrl + Enter: Tag Clip (sub-scene + Good)
+- Ctrl + G: Tick or untick Good (press Tag Clip to keep it)
+- Ctrl + D / Ctrl + M / Ctrl + T: jump to Description / Comment / Take
+- Click the big preview of a video: play it in the outside player
 - Left/Right/P: Navigation and Open
 
 TAB 3: SEQUENCE SORTER
@@ -528,10 +580,14 @@ Credits:
     def load_images_renamer(self):
         folder = filedialog.askdirectory()
         if not folder: return
+        self.session_ready = False  # clearing the scene box must not overwrite the old folder's session
         self.var_scene_no.set("")
         self.load_renamer_folder(folder)
 
-    def load_renamer_folder(self, folder):
+    def load_renamer_folder(self, folder, fresh=False):
+        """Open a folder. A saved, unprocessed session for it is continued unless `fresh`."""
+        self.session_ready = False
+        self.cancel_save()
         self.renamer_source_dir = folder
         self.lbl_renamer_source.config(text=folder)
 
@@ -555,6 +611,9 @@ Credits:
         self.current_renamer_index = 0
         self.ribbon_widgets_renamer = {}
         self.renamer_generation += 1
+        resumed = None if fresh else self.restore_session(folder)
+        self.session_ready = True
+        if resumed: self.lbl_renamer_source.config(text=f"{folder}   (continuing saved session)")
 
         for w in self.r_inner.winfo_children(): w.destroy()
 
@@ -607,6 +666,7 @@ Credits:
         return int(text) if text.isdecimal() and int(text) > 0 else None
 
     def tag_subscene(self):
+        """Tag Clip: keep this clip's sub-scene and Good tick (written into the MP4 when you PROCESS)."""
         if not self.renamer_files: return
         fname = self.renamer_files[self.current_renamer_index]
         if not video_tags.is_taggable(fname):
@@ -617,7 +677,11 @@ Credits:
             messagebox.showerror("Error", "Enter a sub-scene number (1 or higher).")
             return
         self.file_subscenes[fname] = number
+        self.file_good[fname] = self.var_good.get()
+        if fname in self.ribbon_widgets_renamer:
+            self.ribbon_widgets_renamer[fname].set_good(self.var_good.get())
         self.update_tag_label()
+        self.schedule_save()
 
     def clear_subscene(self):
         if not self.renamer_files: return
@@ -625,21 +689,11 @@ Credits:
         if video_tags.is_taggable(fname):
             self.file_subscenes[fname] = 0
             self.update_tag_label()
+            self.schedule_save()
 
     def is_good(self, fname):
         if fname in self.file_good: return self.file_good[fname]
         return self.saved_tags.get(fname, {}).get("good") == "True"
-
-    def save_good(self):
-        if not self.renamer_files: return
-        fname = self.renamer_files[self.current_renamer_index]
-        if not video_tags.is_taggable(fname):
-            self.var_good.set(False)
-            messagebox.showinfo("Info", "Only MP4 files can be tagged.")
-            return
-        self.file_good[fname] = self.var_good.get()
-        if fname in self.ribbon_widgets_renamer:
-            self.ribbon_widgets_renamer[fname].set_good(self.var_good.get())
 
     def update_tag_label(self):
         if not self.renamer_files:
@@ -678,6 +732,7 @@ Credits:
         self.display_media_on_canvas(self.renamer_canvas, self.renamer_source_dir, filename)
         self.update_tag_label()
         self.fill_notes()
+        self.schedule_save()
 
     def save_group(self):
         if not self.renamer_files: return
@@ -688,6 +743,7 @@ Credits:
         # Update Ribbon Color
         if fname in self.ribbon_widgets_renamer:
             self.ribbon_widgets_renamer[fname].set_color(self.groups.color(grp))
+        self.schedule_save()
 
     def prev_image_renamer(self):
         if self.current_renamer_index > 0:
@@ -721,18 +777,46 @@ Credits:
         taggable = bool(fname) and video_tags.is_taggable(fname)
         self.filling_notes = True
         try:
-            for key, var in self.note_vars.items():
-                var.set(self.note_value(fname, key) if taggable else "")
-                self.note_entries[key].config(state="normal" if taggable else "disabled")
+            for key, entry in self.note_entries.items():
+                value = self.note_value(fname, key) if taggable else ""
+                entry.config(state="normal")
+                if key == "comment":
+                    entry.delete("1.0", "end")
+                    entry.insert("1.0", value)
+                    entry.edit_modified(False)
+                else:
+                    self.note_vars[key].set(value)
+                entry.config(state="normal" if taggable else "disabled")
         finally:
             self.filling_notes = False
         self.check_take()
+
+    def on_comment_modified(self, event=None):
+        box = self.note_entries["comment"]
+        if not box.edit_modified(): return
+        box.edit_modified(False)
+        self.save_note("comment")
+
+    def note_text(self, key):
+        """What the box holds, as a single line."""
+        if key == "comment":
+            return re.sub(r"\s*\n\s*", " ", self.note_entries["comment"].get("1.0", "end")).strip()
+        return self.note_vars[key].get().strip()
+
+    def focus_note(self, key):
+        """Ctrl+D / Ctrl+M / Ctrl+T: jump to the Description, Comment or Take box."""
+        if self.notebook.index(self.notebook.select()) != 1 or not self.renamer_files: return
+        entry = self.note_entries[key]
+        if str(entry.cget("state")) == "disabled": return
+        entry.focus_set()
+        if isinstance(entry, tk.Text): entry.mark_set("insert", "end-1c")
+        else: entry.icursor("end")
 
     def save_note(self, key):
         if self.filling_notes or not self.renamer_files: return
         fname = self.renamer_files[self.current_renamer_index]
         if not video_tags.is_taggable(fname): return
-        value = self.note_vars[key].get().strip()
+        value = self.note_text(key)
         if key == "take" and value.isdecimal(): value = str(int(value))
         notes = self.file_notes.setdefault(fname, {})
         if value == self.saved_tags.get(fname, {}).get(key, ""):
@@ -741,10 +825,197 @@ Credits:
             notes[key] = value
         if not notes: del self.file_notes[fname]
         if key == "take": self.check_take()
+        self.schedule_save()
 
     def check_take(self):
         ok = self.take_is_valid(self.note_vars["take"].get().strip())
         self.note_entries["take"].config(bg=self.entry_bg if ok else "#F4B6B6")
+
+    # --- Sessions: progress is saved as you work ---
+    def session_data(self):
+        files = set(self.renamer_files)
+        keep = lambda d: {k: v for k, v in d.items() if k in files}
+        grouped = sum(1 for f in self.renamer_files if self.file_groups.get(f, shot_groups.UNASSIGNED) != shot_groups.UNASSIGNED)
+        return {
+            "status": sessions.ACTIVE,
+            "scene": self.var_scene_no.get().strip(),
+            "sub": self.var_sub_no.get().strip(),
+            "rename_mode": self.var_rename_mode.get(),
+            "index": self.current_renamer_index,
+            "groups": keep(self.file_groups),
+            "subscenes": keep(self.file_subscenes),
+            "good": keep(self.file_good),
+            "notes": keep(self.file_notes),
+            "total": len(self.renamer_files),
+            "grouped": grouped,
+        }
+
+    def has_progress(self):
+        return bool(self.file_groups or self.file_subscenes or self.file_good or self.file_notes
+                    or self.var_scene_no.get().strip())
+
+    def schedule_save(self):
+        if not self.session_ready or not self.renamer_source_dir: return
+        if self.save_job: self.root.after_cancel(self.save_job)
+        self.save_job = self.root.after(500, self.save_session_now)
+
+    def cancel_save(self):
+        if self.save_job:
+            self.root.after_cancel(self.save_job)
+            self.save_job = None
+
+    def save_session_now(self):
+        self.cancel_save()
+        if not self.session_ready or not self.renamer_source_dir or not self.renamer_files: return
+        if not self.has_progress() and not sessions.load(self.renamer_source_dir): return
+        try:
+            sessions.save(self.renamer_source_dir, self.session_data())
+        except OSError:
+            pass  # saving progress must never get in the way of the work
+
+    def restore_session(self, folder):
+        data = sessions.load(folder)
+        if not data or data.get("status") != sessions.ACTIVE: return False
+        files = set(self.renamer_files)
+        pick = lambda key: {k: v for k, v in (data.get(key) or {}).items() if k in files}
+        self.file_groups = {k: v for k, v in pick("groups").items() if isinstance(v, str)}
+        self.file_subscenes = {k: v for k, v in pick("subscenes").items() if isinstance(v, int)}
+        self.file_good = {k: bool(v) for k, v in pick("good").items()}
+        self.file_notes = {k: v for k, v in pick("notes").items() if isinstance(v, dict)}
+        self.var_scene_no.set(str(data.get("scene") or ""))
+        self.var_sub_no.set(str(data.get("sub") or "1"))
+        if data.get("rename_mode") in ("none", "all", "grouped"): self.var_rename_mode.set(data["rename_mode"])
+        index = data.get("index")
+        if isinstance(index, int) and 0 <= index < len(self.renamer_files): self.current_renamer_index = index
+        return True
+
+    def startup_sessions(self):
+        if sessions.list_all(): self.show_sessions_dialog()
+
+    def show_sessions_dialog(self):
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Sessions")
+        dlg.geometry("760x380")
+        dlg.transient(self.root)
+        ttk.Label(dlg, text="Pick a session to carry on where you stopped, or start a new one.",
+                  wraplength=720).pack(padx=10, pady=(10, 5), anchor="w")
+        cols = ("folder", "when", "progress", "status")
+        tree = ttk.Treeview(dlg, columns=cols, show="headings", selectmode="browse", height=10)
+        for col, text, width in (("folder", "Folder", 360), ("when", "Last used", 130),
+                                 ("progress", "Clips grouped", 100), ("status", "Status", 90)):
+            tree.heading(col, text=text)
+            tree.column(col, width=width, anchor="w")
+        tree.tag_configure("done", foreground="gray")
+        tree.pack(fill="both", expand=True, padx=10, pady=5)
+        rows = {}
+
+        def fill():
+            tree.delete(*tree.get_children())
+            rows.clear()
+            for data in sessions.list_all():
+                done = data.get("status") == sessions.PROCESSED
+                when = data.get("updated", "").replace("T", " ")[:16]
+                item = tree.insert("", "end", values=(data["folder"], when,
+                                                      f"{data.get('grouped', 0)} / {data.get('total', 0)}",
+                                                      "Processed" if done else "In progress"),
+                                   tags=("done",) if done else ())
+                rows[item] = data
+
+        def chosen():
+            picked = tree.selection()
+            return rows[picked[0]] if picked else None
+
+        def go_on():
+            data = chosen()
+            if not data:
+                messagebox.showinfo("Sessions", "Select a session first.", parent=dlg)
+                return
+            if not os.path.isdir(data["folder"]):
+                messagebox.showerror("Sessions", "That folder no longer exists.", parent=dlg)
+                return
+            dlg.destroy()
+            self.notebook.select(self.tab_renamer)
+            self.session_ready = False
+            self.var_scene_no.set("")
+            self.load_renamer_folder(data["folder"])
+
+        def new():
+            dlg.destroy()
+            self.notebook.select(self.tab_renamer)
+            self.load_images_renamer()
+
+        def forget():
+            data = chosen()
+            if data and messagebox.askyesno("Sessions", "Remove this session from the list?\n"
+                                            "Your files are not touched.", default="no", parent=dlg):
+                sessions.remove(data["folder"])
+                fill()
+
+        buttons = ttk.Frame(dlg)
+        buttons.pack(fill="x", padx=10, pady=10)
+        ttk.Button(buttons, text="Continue session", command=go_on).pack(side="left")
+        ttk.Button(buttons, text="New session...", command=new).pack(side="left", padx=5)
+        ttk.Button(buttons, text="Remove from list", command=forget).pack(side="left", padx=5)
+        ttk.Button(buttons, text="Close", command=dlg.destroy).pack(side="right")
+        tree.bind("<Double-1>", lambda e: go_on())
+        fill()
+        if rows: tree.selection_set(next(iter(rows)))
+        dlg.grab_set()
+
+    # --- Export as Excel ---
+    def export_excel(self):
+        if not self.renamer_files:
+            messagebox.showinfo("Info", "Select a source folder first.")
+            return
+        try:
+            from openpyxl import Workbook
+            from openpyxl.styles import Font
+            from openpyxl.utils import get_column_letter
+        except ImportError:
+            messagebox.showerror("Missing Library", "Excel export needs openpyxl.\nRun: pip install openpyxl")
+            return
+        path = filedialog.asksaveasfilename(
+            title="Export as Excel", defaultextension=".xlsx", filetypes=[("Excel workbook", "*.xlsx")],
+            initialfile=os.path.basename(self.renamer_source_dir.rstrip("/\\")) + "_log.xlsx")
+        if not path: return
+        scene_no = self.get_number(self.var_scene_no)
+        mode = self.var_rename_mode.get()
+        book = Workbook()
+        sheet = book.active
+        sheet.title = "Clip log"
+        headers = ["Scene", "Sub-scene", "Original name", "Renamed name", "Shot type", "Good", "Take", "Description", "Comment"]
+        sheet.append(headers)
+        for cell in sheet[1]: cell.font = Font(bold=True)
+        for name in self.renamer_files:
+            saved = self.saved_tags.get(name, {})
+            group = self.file_groups.get(name, shot_groups.UNASSIGNED)
+            if name in self.file_subscenes:
+                sub = self.file_subscenes[name]
+                sub_text = video_tags.subscene_label(scene_no, sub) if sub and scene_no else (f"subScene{sub:02d}" if sub else "")
+            else:
+                sub_text = saved.get("subscene", "")
+            new_name = ""
+            if scene_no and video_tags.is_video(name) and (mode == "all" or (mode == "grouped" and group != shot_groups.UNASSIGNED)):
+                new_name = video_tags.renamed(name, scene_no)
+            taggable = video_tags.is_taggable(name)
+            sheet.append([
+                video_tags.scene_label(scene_no) if scene_no else saved.get("scene", ""),
+                sub_text, name, new_name, group,
+                "Yes" if taggable and self.is_good(name) else "",
+                self.note_value(name, "take") if taggable else "",
+                self.note_value(name, "description") if taggable else "",
+                re.sub(r"\s*[\r\n]+\s*", " ", self.note_value(name, "comment")) if taggable else "",
+            ])
+        for i, header in enumerate(headers, 1):
+            longest = max(len(str(row[i - 1].value or "")) for row in sheet.iter_rows())
+            sheet.column_dimensions[get_column_letter(i)].width = min(max(longest + 2, len(header) + 2), 60)
+        sheet.freeze_panes = "A2"
+        try:
+            book.save(path)
+        except OSError as e:
+            messagebox.showerror("Export as Excel", f"Could not save the file (is it open in Excel?):\n{e}")
+            return
+        messagebox.showinfo("Export as Excel", f"Saved {len(self.renamer_files)} clip(s) to:\n{path}")
 
     # --- Groups ---
     def build_group_buttons(self):
@@ -767,6 +1038,7 @@ Credits:
             item.set_color(self.groups.color(self.file_groups.get(name, shot_groups.UNASSIGNED)))
         if self.renamer_files:
             self.var_renamer_group.set(self.file_groups.get(self.renamer_files[self.current_renamer_index], shot_groups.UNASSIGNED))
+        self.schedule_save()
 
     def open_edit_groups_dialog(self):
         dlg = tk.Toplevel(self.root)
@@ -886,7 +1158,7 @@ Credits:
 
         dlg = tk.Toplevel(self.root)
         dlg.title("Check before processing")
-        dlg.geometry("520x520")
+        dlg.geometry("560x600")
         dlg.transient(self.root)
 
         lines = [f"Scene: {video_tags.scene_label(scene)}", f"Folder: {self.renamer_source_dir}", ""]
@@ -904,39 +1176,55 @@ Credits:
                 lines.append(f"{label} changes: {len(changed)} clip(s)" + (f", {removed} removed" if removed else ""))
         if unassigned:
             lines += ["", f"REMINDER: {len(unassigned)} file(s) have no group.",
-                      "They will stay where they are (MP4s still get the scene tag):"]
+                      "They will stay where they are (MP4s still get the scene tag;",
+                      "videos are renamed only if you choose 'Rename all clips'):"]
             lines += [f"   {f}" for f in unassigned]
 
         f_options = ttk.Frame(dlg)
         f_options.pack(side="bottom", fill="x", padx=10, pady=10)
-        var_rename = tk.BooleanVar(value=False)
-        ttk.Checkbutton(f_options, text=f"Rename grouped video clips ({video_tags.renamed('C0001.mp4', scene)})", variable=var_rename).pack(anchor="w")
-        ttk.Label(f_options, text="Photos keep their names.", foreground="gray").pack(anchor="w", padx=(20, 0))
+        example = video_tags.renamed('C0001.mp4', scene)
+        ttk.Label(f_options, text=f"Renaming videos (C0001.mp4 becomes {example}):").pack(anchor="w")
+        for value, label in (("none", "Don't rename"),
+                             ("all", "Rename all clips (even clips with no group)"),
+                             ("grouped", "Rename only clips that have a group")):
+            ttk.Radiobutton(f_options, text=label, value=value, variable=self.var_rename_mode,
+                            command=self.schedule_save).pack(anchor="w", padx=(15, 0))
+        ttk.Label(f_options, text="Photos keep their names.", foreground="gray").pack(anchor="w", padx=(15, 0))
 
         text = tk.Text(dlg, wrap="word", font=("Arial", 10), padx=10, pady=10)
         text.pack(fill="both", expand=True, padx=10, pady=(10, 0))
         text.insert("1.0", "\n".join(lines))
         text.config(state="disabled")
 
-        def proceed():
-            if self.process_groups(scene, var_rename.get(), dlg):
+        def proceed(event=None):
+            if self.process_groups(scene, self.var_rename_mode.get(), dlg):
                 return
             dlg.grab_set()
 
         f_buttons = ttk.Frame(f_options)
-        f_buttons.pack(fill="x", pady=(5, 0))
-        ttk.Button(f_buttons, text="Continue", command=proceed).pack(side="right")
-        ttk.Button(f_buttons, text="Go back", command=dlg.destroy).pack(side="right", padx=5)
+        f_buttons.pack(fill="x", pady=(8, 0))
+        # Continue sits on the left, Go back on the right.
+        ttk.Button(f_buttons, text="Go back", command=dlg.destroy).pack(side="right")
+        btn_continue = ttk.Button(f_buttons, text="Continue", command=proceed)
+        btn_continue.pack(side="right", padx=5)
+        btn_continue.focus_set()
+        dlg.bind("<Return>", proceed)
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
         dlg.grab_set()
 
     def process_groups(self, scene, rename, summary):
+        self.schedule_save()
         folder = self.renamer_source_dir
         files = list(self.renamer_files)
         plan = video_tags.build_plan(folder, files, self.file_groups, scene, self.file_subscenes, rename,
                                      self.file_good, self.groups.names(), self.file_notes)
         tagged = sum(1 for item in plan if item["tags"] and not item["problem"])
         moved = sum(1 for item in plan if item["target"] and not item["problem"])
-        if not self.confirm(f"{tagged} file(s) will be tagged and {moved} file(s) will be moved.", summary):
+        renamed = sum(1 for item in plan if not item["problem"] and item["target"]
+                      and os.path.basename(item["target"]) != item["name"])
+        question = f"{tagged} file(s) will be tagged and {moved} file(s) will be moved."
+        if renamed: question += f"\n{renamed} file(s) will be renamed."
+        if not self.confirm(question, summary):
             return False
         summary.destroy()
         batch = self.journal.start(f"Process in {folder}")
@@ -983,8 +1271,10 @@ Credits:
         return True
 
     def show_process_result(self, done, failures):
+        self.save_session_now()
+        sessions.mark_processed(self.renamer_source_dir)
         self.report("Process", f"Processed {done} file(s).", failures)
-        self.load_renamer_folder(self.renamer_source_dir)
+        self.load_renamer_folder(self.renamer_source_dir, fresh=True)
 
     def confirm(self, message, parent=None):
         """Second check before files change. "No" is the default button."""
@@ -1010,7 +1300,7 @@ Credits:
             messagebox.showerror("Undo", str(e))
             return
         self.report("Undo", f"Put back {restored} file(s).", failures)
-        if os.path.isdir(self.renamer_source_dir): self.load_renamer_folder(self.renamer_source_dir)
+        if os.path.isdir(self.renamer_source_dir): self.load_renamer_folder(self.renamer_source_dir, fresh=True)
         if os.path.isdir(self.visual_source_dir): self.refresh_file_list()
 
     def report(self, title, summary, failures):
@@ -1025,6 +1315,7 @@ Credits:
         if self.tagging_busy:
             messagebox.showwarning("Please wait", "Videos are still being processed.")
             return
+        self.save_session_now()
         self.root.destroy()
 
     def generate_thumbnails_renamer_thread(self, generation):
@@ -1172,8 +1463,19 @@ Credits:
         event.widget.focus_set()  # clicking the preview leaves any text box
         self._drag_start_x = event.x
         self._drag_start_y = event.y
+        self._drag_moved = 0
+
+    def on_canvas_click(self, is_renamer):
+        """A click (not a drag) on the big preview plays the video in the outside player."""
+        if self._drag_moved > 4: return
+        if is_renamer:
+            if self.renamer_files and video_tags.is_video(self.renamer_files[self.current_renamer_index]):
+                self.open_current_renamer()
+        elif self.image_files and video_tags.is_video(self.image_files[self.current_image_index]):
+            self.open_current_file()
 
     def on_drag_move(self, event, is_renamer=False):
+        self._drag_moved += abs(event.x - self._drag_start_x) + abs(event.y - self._drag_start_y)
         if not self.pil_image_raw: return
         dx = event.x - self._drag_start_x
         dy = event.y - self._drag_start_y

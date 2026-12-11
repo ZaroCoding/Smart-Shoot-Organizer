@@ -2,3 +2,9 @@ __pycache__/
 *.pyc
 build/
 dist/
+# Built programs are too big for git; attach them to a GitHub Release instead.
+*.exe
+# Local knowledge-graph output
+graphify-out/
+# Local test/session data
+*.tmp

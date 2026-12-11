@@ -1,11 +1,12 @@
 # -*- mode: python ; coding: utf-8 -*-
+VERSION = open('VERSION', encoding='utf-8').read().strip()
 
 
 a = Analysis(
     ['photo_organizer.py'],
     pathex=[],
     binaries=[],
-    datas=[('app_icon.ico', '.')],
+    datas=[('app_icon.ico', '.'), ('VERSION', '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
@@ -22,7 +23,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='SmartShootOrganizer',
+    name=f'SmartShootOrganizer_v{VERSION}',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

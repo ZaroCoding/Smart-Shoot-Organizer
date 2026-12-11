@@ -4,6 +4,15 @@ This tool was originally made to reduce post-shoot workload in Inter IIT Photogr
 
 ## **What's New**
 
+### **v3.1.0**
+* **Sessions:** progress is saved automatically per folder, so closing the app by mistake loses nothing. Pick the session at start-up or with **Sessions...**.
+* **Export as Excel:** one row per clip with scene, sub-scene, original and renamed name, shot type, Good, take, description and comment.
+* **Rename options:** Don't rename, Rename all clips, or Rename only clips that have a group.
+* **Tag Clip** now sits next to Good and keeps the sub-scene and Good tick together. Take sits beside Sub-scene, and the Comment box is bigger.
+* Click the big preview of a video to play it in your outside player. New shortcuts: Ctrl+D, Ctrl+M, Ctrl+T.
+
+### **Earlier**
+
 ### **Metadata editing for Premiere Pro**
 * Tags are written inside MP4 files and show up in Premiere's Metadata panel:
 
@@ -39,7 +48,7 @@ This tool was originally made to reduce post-shoot workload in Inter IIT Photogr
 
 Run from source with Python:
 
-    pip install Pillow opencv-python
+    pip install -r requirements.txt
     python photo_organizer.py
 
 To build a Windows `.exe`:
@@ -82,12 +91,16 @@ Needs [ExifTool](https://exiftool.org/) (`winget install OliverBetz.ExifTool`).
 
 1. **Load Media:** Select one scene's folder.
 2. **Scene number:** Type it once (saved as scene01).
-3. **Sub-scene (optional):** Set a number and click **Tag Clip** or press Ctrl+Enter.
+3. **Sub-scene (optional):** Set a number, tick **Good** (Ctrl+G) for good takes, then click **Tag Clip** or press Ctrl+Enter. Tag Clip keeps the sub-scene and the Good tick.
 4. **Group:** Wide, Medium, Close up, Insert, BTS or Trash (Ctrl+1 to Ctrl+6).
-5. **Good (optional):** Tick it (Ctrl+G) for good takes.
-6. **Clip Notes (optional):** Type a Description, Comment or Take. Notes already in a clip are shown; empty a box to remove that note. Press Enter or Esc to leave a box.
+5. **Take (optional):** Sits next to Sub-scene. Ctrl+T jumps to it.
+6. **Clip Notes (optional):** Type a Description (Ctrl+D) or Comment (Ctrl+M; the box is bigger and saved as one line). They save as you type. Notes already in a clip are shown; empty a box to remove that note. Press Enter or Esc to leave a box.
 7. **Your own groups (optional):** **Edit Groups...** adds groups after the built-in six. The first four get Ctrl+7, 8, 9 and 0. Renaming or deleting a group never touches folders on disk.
-8. **PROCESS:** Check the summary, Continue, then confirm.
+8. **PROCESS:** Check the summary, pick a rename option (**Don't rename**, **Rename all clips**, or **Rename only clips that have a group**), Continue, then confirm.
+9. **Export as Excel:** Saves every clip (scene, sub-scene, original and renamed name, shot type, Good, take, description, comment) to an .xlsx file.
+10. **Sessions:** Progress is saved automatically per folder. Closed the app by mistake? Pick the session from the list at start-up (or **Sessions...**) and carry on. Processed sessions stay in the list, greyed out.
+
+Clicking the big preview of a video plays it in your outside player (VLC if installed).
 
 MP4 files get these tags inside the file: **Scene** (scene01), **Shot** (group name) and **Log Note** (scene01\_subScene01), plus **Good**, **Description**, **Comment** and **Take** when set. Grouped files move into a folder named after the group. Nothing is deleted or overwritten, and XML files are left alone. Tag clips before importing them into Premiere Pro.
 
@@ -118,6 +131,7 @@ MP4 files get these tags inside the file: **Scene** (scene01), **Shot** (group n
 | **Your own groups 1-4** | Ctrl \+ 7 / 8 / 9 / 0 |
 | **Tag Sub-scene** | Ctrl \+ Enter |
 | **Good** | Ctrl \+ G |
+| **Description / Comment / Take box** | Ctrl \+ D / M / T |
 | **Zoom** | Scroll Wheel |
 
 ## **Credits**

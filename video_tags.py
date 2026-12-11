@@ -157,7 +157,8 @@ def build_plan(source_dir, files, groups, scene_no, subscenes, rename=False, goo
                group_names=(), notes=None):
     """Work out what will happen to each file, without touching anything.
 
-    With `rename`, grouped videos get the scene prefix (see `renamed`); photos keep their names.
+    `rename` is "none", "grouped" (only videos that have a group get the scene prefix, see `renamed`)
+    or "all" (every video gets it, grouped or not). True means "grouped". Photos keep their names.
     `groups` maps file name to a shot group; `subscenes` maps file name to a
     sub-scene number, or 0 to remove a saved sub-scene; `good` maps file name to
     True (tick Good) or False (untick it); `notes` maps file name to
@@ -167,6 +168,7 @@ def build_plan(source_dir, files, groups, scene_no, subscenes, rename=False, goo
     """
     good = good or {}
     notes = notes or {}
+    rename = {True: "grouped", False: "none", None: "none"}.get(rename, rename)
     plan = []
     planned = set()
     for name in files:
@@ -190,14 +192,21 @@ def build_plan(source_dir, files, groups, scene_no, subscenes, rename=False, goo
 
         target = None
         problem = None
+        new_name = name
+        if is_video(name) and (rename == "all" or (rename == "grouped" and group)):
+            new_name = renamed(name, scene_no)
         if group:
-            new_name = renamed(name, scene_no) if rename and is_video(name) else name
             target = os.path.join(source_dir, group, new_name)
+            shown = f"{group}\\{new_name}"
+        elif new_name != name:
+            target = os.path.join(source_dir, new_name)  # renamed in place
+            shown = new_name
+        if target:
             key = os.path.normcase(target)
             if os.path.exists(target):
-                problem = f"{group}\\{new_name} already exists"
+                problem = f"{shown} already exists"
             elif key in planned:
-                problem = f"another clip in this run is also becoming {group}\\{new_name}"
+                problem = f"another clip in this run is also becoming {shown}"
             planned.add(key)
 
         if tags or target:
