@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 
+import exiftool_setup
 from safe_files import move_no_overwrite
 
 TAGGABLE_EXTS = {".mp4"}
@@ -46,6 +47,12 @@ def subscene_label(scene_no, sub_no):
     return f"{scene_label(scene_no)}_subScene{sub_no:02d}"
 
 
+def subscene_number(label):
+    """3 for "scene01_subScene03" (the Log Note written by this app), else None."""
+    match = re.search(r"subScene0*(\d+)$", label or "", re.IGNORECASE)
+    return int(match.group(1)) if match and int(match.group(1)) > 0 else None
+
+
 def renamed(name, scene_no):
     """scene01_ + the original name, extension untouched. An old scene prefix is replaced, never doubled."""
     return f"{scene_label(scene_no)}_{_SCENE_PREFIX.sub('', name, count=1)}"
@@ -63,6 +70,9 @@ def find_exiftool():
     found = shutil.which("exiftool")
     if found:
         return found
+    own = exiftool_setup.installed_path()   # the copy the app downloaded for itself
+    if own:
+        return own
     if sys.platform == "win32":
         for var in ("LOCALAPPDATA", "ProgramFiles"):
             root = os.environ.get(var, "")

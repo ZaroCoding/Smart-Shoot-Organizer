@@ -22,6 +22,7 @@ import safe_files
 import sessions
 import shot_groups
 import video_tags
+import excel_import
 
 EXIFTOOL = video_tags.find_exiftool()
 
@@ -118,7 +119,8 @@ class Tab2Tests(unittest.TestCase):
 
     def listing(self):
         found = []
-        for base, _, names in os.walk(self.folder):
+        for base, dirs, names in os.walk(self.folder):
+            if sessions.FOLDER_DIR in dirs: dirs.remove(sessions.FOLDER_DIR)   # the app's own hidden log
             found += [os.path.relpath(os.path.join(base, n), self.folder).replace("\\", "/") for n in names]
         return sorted(found)
 
@@ -153,36 +155,74 @@ class Tab2Tests(unittest.TestCase):
         self.run_process("none")
         self.assertIn("Drone/C0001.MP4", self.listing())
 
-    # ---- tag clip / good ----
-    def test_good_tick_alone_stages_nothing_until_tag_clip(self):
+    # ---- sub-scene / take counters and Good: saved at once ----
+    def test_good_saves_at_once_and_ctrl_g_toggles(self):
         self.select("C0001.MP4")
-        self.app.var_good.set(True)
-        self.assertNotIn("C0001.MP4", self.app.file_good)
-        self.app.handle_shortcut("good")           # Ctrl+G only flips the tick
-        self.assertFalse(self.app.var_good.get())
-        self.app.handle_shortcut("good")
-        self.assertNotIn("C0001.MP4", self.app.file_good)
-        self.app.var_sub_no.set("2")
-        self.app.handle_shortcut("subscene")       # Ctrl+Enter = Tag Clip
-        self.assertEqual(self.app.file_subscenes["C0001.MP4"], 2)
+        self.app.handle_shortcut("good")           # Ctrl+G
         self.assertIs(self.app.file_good["C0001.MP4"], True)
-
-    def test_tag_clip_needs_valid_subscene_and_mp4(self):
-        self.select("C0001.MP4")
-        self.app.var_sub_no.set("0")
-        self.app.tag_subscene()
-        self.assertTrue(self.dialogs["showerror"].called)
-        self.assertNotIn("C0001.MP4", self.app.file_subscenes)
+        self.assertTrue(self.app.var_good.get())
+        self.app.handle_shortcut("good")
+        self.assertNotIn("C0001.MP4", self.app.file_good)   # back to what the file holds
         self.select("IMG_1.jpg")
-        self.app.var_sub_no.set("1")
-        self.app.tag_subscene()
+        self.app.handle_shortcut("good")           # photos cannot hold Good
+        self.assertNotIn("IMG_1.jpg", self.app.file_good)
+        self.assertEqual(str(self.app.good_check.cget("state")), "disabled")
+
+    def test_subscene_counter_tags_on_change(self):
+        self.select("C0001.MP4")
+        self.assertEqual(self.app.var_sub_no.get(), "")             # starts empty: no tag
+        self.app.var_sub_no.set("4")
+        self.assertEqual(self.app.file_subscenes["C0001.MP4"], 4)
+        self.select("C0002.MP4")
+        self.assertEqual(self.app.var_sub_no.get(), "")             # nothing carried over
+        self.assertNotIn("C0002.MP4", self.app.file_subscenes)
+        self.select("C0001.MP4")
+        self.assertEqual(self.app.var_sub_no.get(), "4")
+        self.app.var_sub_no.set("")
+        self.assertNotIn("C0001.MP4", self.app.file_subscenes)      # file had none: nothing to do
+
+    def test_counter_up_down_and_empty(self):
+        for box, var in ((self.app.sub_entry, self.app.var_sub_no),
+                         (self.app.note_entries["take"], self.app.note_vars["take"])):
+            self.select("C0001.MP4")
+            self.app.step_counter(box, var, -1); self.assertEqual(var.get(), "")   # down on empty: stays empty
+            self.app.step_counter(box, var, 1); self.assertEqual(var.get(), "1")
+            self.app.step_counter(box, var, 1); self.assertEqual(var.get(), "2")
+            self.app.step_counter(box, var, -1); self.app.step_counter(box, var, -1)
+            self.assertEqual(var.get(), "")                                         # 1 then down = empty
+            var.set("998"); self.app.step_counter(box, var, 1); self.app.step_counter(box, var, 1)
+            self.assertEqual(var.get(), "999")
+            self.app.empty_counter(box, var); self.assertEqual(var.get(), "")       # Backspace / Delete
+        self.assertNotIn("C0001.MP4", self.app.file_subscenes)
+        self.assertNotIn("take", self.app.file_notes.get("C0001.MP4", {}))
+
+    def test_counter_keys_and_typing_rules(self):
+        self.select("C0001.MP4")
+        box = self.app.sub_entry
+        box.focus_force(); self.root.update()
+        box.event_generate("<<Increment>>"); box.event_generate("<<Increment>>")
+        self.assertEqual(self.app.var_sub_no.get(), "2")
+        box.event_generate("<<Decrement>>")
+        self.assertEqual(self.app.var_sub_no.get(), "1")
+        box.event_generate("<<Decrement>>")
+        self.assertEqual(self.app.var_sub_no.get(), "")
+        for text, ok in (("", True), ("7", True), ("999", True), ("0", False), ("1000", False),
+                         ("abc", False), ("07", False)):
+            self.assertEqual(self.app.counter_text_ok(text), ok, text)
+
+    def test_counters_disabled_for_non_mp4(self):
+        self.select("IMG_1.jpg")
+        self.assertEqual(str(self.app.sub_entry.cget("state")), "disabled")
+        self.app.step_counter(self.app.sub_entry, self.app.var_sub_no, 1)
         self.assertNotIn("IMG_1.jpg", self.app.file_subscenes)
 
-    def test_clear_subscene(self):
-        self.select("C0001.MP4")
-        self.app.var_sub_no.set("3"); self.app.tag_subscene()
-        self.app.clear_subscene()
-        self.assertEqual(self.app.file_subscenes["C0001.MP4"], 0)
+    def test_no_tag_clip_or_clear_buttons(self):
+        def walk(w):
+            yield w
+            for c in w.winfo_children(): yield from walk(c)
+        texts = [w.cget("text") for w in walk(self.app.tab_renamer) if w.winfo_class() == "TButton"]
+        self.assertFalse([t for t in texts if "Tag Clip" in t or t == "Clear"])
+        self.assertIn("Import from Excel...", texts)
 
     # ---- notes ----
     def test_notes_saved_when_typed_and_comment_is_one_line(self):
@@ -214,25 +254,26 @@ class Tab2Tests(unittest.TestCase):
         self.select("C0001.MP4")
         self.root.deiconify(); self.root.focus_force()
         self.root.update()
-        for key, name in (("note_description", "description"), ("note_comment", "comment"), ("note_take", "take")):
+        for key, name in (("note_description", "description"), ("note_comment", "comment"), ("note_take", "take"),
+                          ("note_subscene", "subscene")):
             self.app.handle_shortcut(key)
             self.root.update()
-            self.assertIs(self.root.focus_get(), self.app.note_entries[name])
+            self.assertIs(self.root.focus_get(), self.app.jump_boxes[name])
 
     # ---- preview click ----
     def test_click_on_video_preview_opens_player_but_drag_does_not(self):
         with mock.patch.object(self.app, "open_file_external") as opener:
             self.select("C0001.MP4")
             self.app._drag_moved = 0
-            self.app.on_canvas_click(True)
+            self.app.on_canvas_click()
             opener.assert_called_once_with(self.folder, "C0001.MP4")
             opener.reset_mock()
             self.app._drag_moved = 40
-            self.app.on_canvas_click(True)
+            self.app.on_canvas_click()
             opener.assert_not_called()
             self.select("IMG_1.jpg")
             self.app._drag_moved = 0
-            self.app.on_canvas_click(True)
+            self.app.on_canvas_click()
             opener.assert_not_called()
 
     # ---- process: tags + moves ----
@@ -243,7 +284,7 @@ class Tab2Tests(unittest.TestCase):
         self.group("C0004.MOV", "Medium")
         self.group("IMG_1.jpg", "Insert")
         self.select("C0001.MP4")
-        self.app.var_sub_no.set("3"); self.app.var_good.set(True); self.app.tag_subscene()
+        self.app.var_sub_no.set("3"); self.app.toggle_good()
         self.app.note_vars["take"].set("5"); self.app.note_vars["description"].set("Wide shot")
         self.app.note_entries["comment"].insert("1.0", "actor late")
         self.root.update()
@@ -315,7 +356,7 @@ class Tab2Tests(unittest.TestCase):
     def test_removing_saved_notes_and_subscene(self):
         self.app.var_scene_no.set("1")
         self.select("C0001.MP4")
-        self.app.var_sub_no.set("1"); self.app.tag_subscene()
+        self.app.var_sub_no.set("1")
         self.app.note_vars["description"].set("old")
         self.root.update()
         self.run_process("none", scene=1)
@@ -325,7 +366,7 @@ class Tab2Tests(unittest.TestCase):
         self.pump(1.0)
         self.assertEqual(self.app.note_vars["description"].get(), "old")
         self.app.note_vars["description"].set("")      # empty a box -> remove the note
-        self.app.clear_subscene()
+        self.app.empty_counter(self.app.sub_entry, self.app.var_sub_no)
         self.root.update()
         self.run_process("none", scene=1)
         t = self.tags("C0001.MP4")
@@ -439,6 +480,203 @@ class Tab2Tests(unittest.TestCase):
         with mock.patch.object(po.filedialog, "asksaveasfilename", return_value=""):
             self.app.export_excel()
         self.assertFalse(self.dialogs["showinfo"].called)
+
+    # ---- folder log and recovery after errors ----
+    def test_session_is_kept_inside_the_footage_folder(self):
+        self.group("C0001.MP4", "Wide")
+        self.app.save_session_now()
+        inside = sessions.folder_path(self.folder)
+        self.assertTrue(os.path.isfile(inside))
+        # the profile copy is lost: the folder copy alone brings everything back
+        for name in os.listdir(sessions.SESSIONS_DIR): os.remove(os.path.join(sessions.SESSIONS_DIR, name))
+        self.app.file_groups = {}
+        self.open_app(self.app)
+        self.assertEqual(self.app.file_groups, {"C0001.MP4": "Wide"})
+
+    def test_newer_copy_wins(self):
+        self.group("C0001.MP4", "Wide"); self.app.save_session_now()
+        with mock.patch.object(sessions, "_make_hidden_dir", side_effect=OSError("read-only")):
+            self.group("C0001.MP4", "Trash"); self.app.save_session_now()   # only the profile copy is written
+        self.open_app(self.app)
+        self.assertEqual(self.app.file_groups, {"C0001.MP4": "Trash"})
+
+    def failing_write(self, bad_names):
+        real = video_tags.write_tags
+        def write(exiftool, path, tags):
+            if os.path.basename(path) in bad_names:
+                raise PermissionError(5, "Access is denied", path)
+            return real(exiftool, path, tags)
+        return mock.patch.object(video_tags, "write_tags", side_effect=write)
+
+    def test_failed_clips_keep_their_settings_and_retry(self):
+        self.full_setup()
+        with self.failing_write({"C0001.MP4"}):
+            self.run_process("none", scene=2)
+        # the clip that failed is still there with everything set; the others are done and dropped
+        self.assertIn("C0001.MP4", self.app.renamer_files)
+        self.assertEqual(self.app.file_groups, {"C0001.MP4": "Wide"})
+        self.assertEqual(self.app.file_subscenes, {"C0001.MP4": 3})
+        self.assertEqual(self.app.file_good, {"C0001.MP4": True})
+        self.assertEqual(self.app.file_notes["C0001.MP4"]["comment"], "actor late")
+        self.assertEqual(self.app.var_scene_no.get(), "2")
+        data = sessions.load(self.folder)
+        self.assertEqual(data["status"], sessions.ACTIVE)
+        # also after a restart
+        self.app.file_groups = {}
+        self.open_app(self.app)
+        self.assertEqual(self.app.file_groups, {"C0001.MP4": "Wide"})
+        # the log names the failure
+        log = open(sessions.log_path(self.folder), encoding="utf-8").read()
+        self.assertIn("FAILED  C0001.MP4", log)
+        self.assertIn("Access is denied", log)
+        self.assertIn("OK      C0002.MP4", log)
+        # press PROCESS again once the problem is gone
+        self.dialogs["showinfo"].reset_mock()
+        self.run_process("none", scene=2)
+        self.assertIn("Wide/C0001.MP4", self.listing())
+        t = self.tags("Wide", "C0001.MP4")
+        self.assertEqual((t["subscene"], t["good"], t["comment"]), ("scene02_subScene03", "True", "actor late"))
+        self.assertEqual(sessions.load(self.folder)["status"], sessions.PROCESSED)
+
+    def test_failure_message_points_to_the_log(self):
+        self.full_setup()
+        with self.failing_write({"C0001.MP4"}):
+            self.app.var_rename_mode.set("none")
+            dlg = tk.Toplevel(self.root)
+            self.app.process_groups(2, "none", dlg)
+            for _ in range(600):
+                self.root.update()
+                if self.dialogs["showwarning"].called: break
+                import time; time.sleep(0.05)
+        message = self.dialogs["showwarning"].call_args[0][1]
+        self.assertIn("press PROCESS again", message)
+        self.assertIn(sessions.log_path(self.folder), message)
+
+    # ---- Excel import ----
+    def export_to(self, name="log.xlsx"):
+        out = os.path.join(self.tmp, name)
+        with mock.patch.object(po.filedialog, "asksaveasfilename", return_value=out):
+            self.app.export_excel()
+        return out
+
+    def edit_sheet(self, path, change):
+        from openpyxl import load_workbook
+        book = load_workbook(path)
+        change(book.active)
+        book.save(path)
+
+    def read_sheet(self, path):
+        result = excel_import.read(path, self.app.renamer_files)
+        self.app.check_import_groups(result)
+        return result
+
+    def test_import_restores_an_export(self):
+        self.full_setup()
+        out = self.export_to()
+        self.app.file_groups, self.app.file_subscenes, self.app.file_good, self.app.file_notes = {}, {}, {}, {}
+        self.app.var_scene_no.set("")
+        changed = self.app.apply_import(self.read_sheet(out), "fill")
+        self.assertEqual(changed, 4)
+        self.assertEqual(self.app.file_groups, {"C0001.MP4": "Wide", "C0002.MP4": "Close up",
+                                                "C0004.MOV": "Medium", "IMG_1.jpg": "Insert"})
+        self.assertEqual(self.app.file_subscenes, {"C0001.MP4": 3})
+        self.assertEqual(self.app.file_good, {"C0001.MP4": True})
+        self.assertEqual(self.app.file_notes["C0001.MP4"], {"take": "5", "description": "Wide shot",
+                                                            "comment": "actor late"})
+        self.assertEqual(self.app.var_scene_no.get(), "2")
+        self.assertEqual(sessions.load(self.folder)["groups"]["C0002.MP4"], "Close up")   # saved at once
+
+    def test_import_three_modes(self):
+        self.full_setup()
+        out = self.export_to()
+        def change(sheet):
+            for row in sheet.iter_rows(min_row=2):
+                if row[2].value == "C0001.MP4": row[7].value = "From Excel"; row[4].value = "Medium"
+                if row[2].value == "C0003.MP4": row[4].value = "BTS"; row[7].value = "new clip"
+        self.edit_sheet(out, change)
+        self.app.note_vars["description"].set("")        # C0001 description now empty here
+        self.root.update()
+        result = self.read_sheet(out)
+        # Keep my saved work: only C0003 (nothing saved) changes
+        changes, _ = self.app.import_changes(result, "keep")
+        self.assertEqual(set(changes), {"C0003.MP4"})
+        # Fill the gaps: C0001 keeps Wide but gets the description
+        changes, _ = self.app.import_changes(result, "fill")
+        self.assertEqual(changes["C0001.MP4"], {"description": "From Excel"})
+        # Excel wins: C0001 becomes Medium too
+        changes, _ = self.app.import_changes(result, "excel")
+        self.assertEqual(changes["C0001.MP4"], {"group": "Medium", "description": "From Excel"})
+        self.app.apply_import(result, "excel")
+        self.assertEqual(self.app.file_groups["C0001.MP4"], "Medium")
+        self.assertEqual(self.app.file_groups["C0003.MP4"], "BTS")
+
+    def test_import_names_missing_columns(self):
+        out = self.export_to()
+        self.edit_sheet(out, lambda sheet: (sheet.delete_cols(7), sheet.delete_cols(1)))   # Take, Scene
+        with self.assertRaises(excel_import.SheetError) as caught:
+            excel_import.read(out, self.app.renamer_files)
+        self.assertIn("Scene", str(caught.exception))
+        self.assertIn("Take", str(caught.exception))
+        with mock.patch.object(po.filedialog, "askopenfilename", return_value=out):
+            self.app.import_excel()
+        self.assertIn("Take", self.dialogs["showerror"].call_args[0][1])
+
+    def test_import_columns_in_any_order_and_renamed_names_match(self):
+        from openpyxl import Workbook
+        out = os.path.join(self.tmp, "mine.xlsx")
+        book = Workbook(); sheet = book.active
+        sheet.append(["Comment", "Take", "Good", "Shot type", "Renamed name", "Original name",
+                      "Sub-scene", "Scene", "Description", "Extra"])
+        sheet.append(["c", 4, "Yes", "wide", "", "C0001.MP4", "scene03_subScene02", "scene03", "d", "x"])
+        sheet.append([None, None, None, "Close up", "scene03_C0002.MP4", "gone.MP4", None, "scene03", None, None])
+        sheet.append([None, "abc", "maybe", "Drone", "", "C0003.MP4", "x", "", None, None])
+        sheet.append([None, None, None, "Wide", "", "NOPE.MP4", None, "", None, None])
+        book.save(out)
+        files = self.app.renamer_files + ["scene03_C0002.MP4"]
+        result = excel_import.read(out, files)
+        self.assertEqual(result["scene"], 3)
+        self.assertEqual(result["clips"]["C0001.MP4"], {"group": "wide", "subscene": 2, "good": True, "take": 4,
+                                                        "description": "d", "comment": "c"})
+        self.assertEqual(result["clips"]["scene03_C0002.MP4"], {"group": "Close up"})   # matched by renamed name
+        self.assertEqual(result["clips"]["C0003.MP4"], {"group": "Drone"})              # bad cells left out
+        self.assertEqual(len(result["problems"]), 3)
+        self.assertEqual(result["unmatched"], [(5, "NOPE.MP4")])
+        self.app.check_import_groups(result)
+        self.assertEqual(result["new_groups"], ["Drone"])
+        self.app.apply_import(result, "excel")
+        self.assertEqual(self.app.file_groups["C0001.MP4"], "Wide")     # matched the built-in group
+        self.assertIn("Drone", self.app.groups.names())                 # unknown shot type: new group
+        self.assertEqual(self.app.file_groups["C0003.MP4"], "Drone")
+
+    def test_import_refuses_mixed_scenes(self):
+        out = self.export_to()
+        self.edit_sheet(out, lambda sheet: (setattr(sheet["A2"], "value", "scene01"),
+                                            setattr(sheet["A3"], "value", "scene04")))
+        with self.assertRaises(excel_import.SheetError) as caught:
+            excel_import.read(out, self.app.renamer_files)
+        self.assertIn("scene04", str(caught.exception))
+
+    def test_import_dialog_offers_three_modes(self):
+        out = self.export_to()
+        with mock.patch.object(po.filedialog, "askopenfilename", return_value=out):
+            self.app.import_excel()
+        self.root.update()
+        dlg = [w for w in self.root.winfo_children() if isinstance(w, tk.Toplevel)][-1]
+        def walk(w):
+            yield w
+            for c in w.winfo_children(): yield from walk(c)
+        radios = [w.cget("text").split(":")[0] for w in walk(dlg) if w.winfo_class() == "TRadiobutton"]
+        self.assertEqual(radios, ["Excel wins", "Keep my saved work", "Fill the gaps"])
+        dlg.destroy()
+
+    def test_only_organizer_and_help_tabs(self):
+        tabs = [self.app.notebook.tab(t, "text") for t in self.app.notebook.tabs()]
+        self.assertEqual(tabs, ["Organizer", "Help"])
+        self.assertEqual(self.root.title().split(" v")[0], "Smart Footage Organizer")
+        self.assertNotIn("Musaib", self.root.title())
+        help_text = self.app.help_text.get("1.0", "end")
+        self.assertIn("Idea by Musaib Bin Bashir", help_text)
+        self.assertIn("WinError 5", help_text)
 
     # ---- process dialog layout ----
     def test_process_dialog_button_order_and_options(self):

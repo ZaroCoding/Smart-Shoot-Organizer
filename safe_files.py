@@ -8,7 +8,6 @@ import shutil
 from datetime import datetime
 
 JOURNAL_PATH = os.path.join(os.path.expanduser("~"), ".smart_shoot_organizer", "undo.json")
-TRASH_FOLDER = "Trash"
 
 
 def _same_file(a, b):
@@ -114,56 +113,3 @@ class Journal:
         self._save(batches)
         return restored, failures
 
-
-def related_files(folder, filename, media_exts):
-    """Sidecars of `filename`: IMG_1.CR2 or IMG_1.JPG.xmp for IMG_1.JPG, never IMG_10.
-
-    Other photos and videos are left out; they are labelled on their own.
-    """
-    stem = os.path.splitext(filename)[0].lower()
-    found = []
-    for name in os.listdir(folder):
-        other_stem, ext = os.path.splitext(name)
-        if name == filename or ext.lower() in media_exts or not os.path.isfile(os.path.join(folder, name)):
-            continue
-        if other_stem.lower() in (stem, filename.lower()):
-            found.append(name)
-    return found
-
-
-def sort_labelled(source_dir, out_root, labels, renames, action, include_related, media_exts, journal):
-    """The Visual Sorter: Green and Yellow are moved or copied, Red is moved to Trash.
-
-    A photo and its sidecars are handled together: if any of them would replace an
-    existing file, none of them is touched. Returns (done, [(name, reason)]).
-    """
-    batch = journal.start(f"Sort Now in {source_dir}")
-    done, failures = 0, []
-    for filename, label in labels.items():
-        if label == "Unmarked":
-            continue
-        trash = label == "Red"
-        folder = os.path.join(out_root, TRASH_FOLDER if trash else label)
-        new_name = filename if trash else renames.get(filename, filename)
-        try:
-            pairs = [(filename, new_name)]
-            if include_related:
-                stem = os.path.splitext(filename)[0]
-                new_stem = os.path.splitext(new_name)[0]
-                for other in related_files(source_dir, filename, media_exts):
-                    pairs.append((other, new_stem + other[len(stem):]))
-            for _, target_name in pairs:
-                _refuse_existing(os.path.join(folder, target_name))
-            os.makedirs(folder, exist_ok=True)
-            for old, target_name in pairs:
-                source = os.path.join(source_dir, old)
-                target = os.path.join(folder, target_name)
-                if action == "copy" and not trash:
-                    copy_no_overwrite(source, target)
-                else:
-                    move_no_overwrite(source, target)
-                    journal.add(batch, source, target)
-            done += 1
-        except OSError as error:
-            failures.append((filename, str(error)))
-    return done, failures
