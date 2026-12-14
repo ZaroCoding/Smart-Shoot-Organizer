@@ -107,6 +107,18 @@ Clicking the big preview of a video plays it in your outside player (VLC if inst
 
 MP4 files get these tags inside the file: **Scene** (scene01), **Shot** (group name) and **Log Note** (scene01\_subScene01), plus **Good**, **Description**, **Comment** and **Take** when set. Grouped files move into a folder named after the group. Nothing is deleted or overwritten, and XML files are left alone. Tag clips before importing them into Premiere Pro.
 
+> **⚠️ Close other programs using your clips before you press PROCESS.**
+> If another program has a clip open, Windows won't let the app update it, and the clip is skipped with this error:
+>
+> `[WinError 5] Access is denied: '...\CLIP.__tagging__.MP4' -> '...\CLIP.MP4'`
+>
+> Common causes:
+> * **OneDrive / Google Drive / Dropbox sync:** if your footage is in a synced folder, **pause syncing** while you process (OneDrive: tray icon → Pause syncing).
+> * **Premiere Pro or another editor** with the clips imported in an open project.
+> * **A video player** (VLC, Media Player) still open on a clip, even if paused.
+>
+> Your original clips are not changed when this happens. Close the program that's using them, then press **PROCESS** again to finish the skipped clips.
+
 ### **Tab 3: Sequence Sorter**
 
 *Best for: When you have chosen photos/videos already and have shorthand numbers of files.*
